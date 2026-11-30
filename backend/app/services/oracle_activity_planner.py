@@ -51,7 +51,9 @@ class Contract:
             raise ContractError("IN and OUT codes must be distinct")
         names = set()
         for name, value in self.company_attributes:
-            if (not name or not value or len(name) > 240 or len(value) > 150
+            if (not isinstance(name, str) or not name.strip()
+                    or not isinstance(value, str) or not value
+                    or len(name) > 240 or len(value) > 150
                     or name == "PayrollTimeType" or name in names):
                 raise ContractError("Invalid company attribute")
             names.add(name)
@@ -79,6 +81,7 @@ class Fact:
     # CELL_IN opens the configured workshop activity. CELL_OUT opens the
     # explicit reason activity, or None for an approved end-work action.
     next_activity: Activity | None = None
+    source_type: str = "TIME_EVENT"
 
 
 @dataclass(frozen=True)
@@ -117,7 +120,9 @@ class PlannedEvent:
 def _request_number(fact: Fact, ordinal: int) -> str:
     # Stable across attempts; distinct from legacy BSS request numbers.
     # The durable source ledger must prevent re-planning an existing fact.
-    key = "\x1f".join((fact.factory, fact.badge, fact.boundary.value, fact.source_id, str(ordinal)))
+    # Include source namespace as well as its stable identifier: cell UUIDs,
+    # SECURITY_DB transactions and imported log keys have separate domains.
+    key = "\x1f".join((fact.factory, fact.badge, fact.source_type, fact.source_id, str(ordinal)))
     return "BSS-ACT-" + sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -127,12 +132,22 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
     The caller must atomically persist the source-fact ledger, updated state,
     and ordered outbox. Missing/late facts must be reconciled, not guessed.
     """
-    if (not fact.source_id or not fact.factory or not isinstance(fact.badge, str)
+    if (not isinstance(fact.source_id, str) or not fact.source_id.strip() or len(fact.source_id) > 200
+            or not isinstance(fact.source_type, str) or not fact.source_type.strip() or len(fact.source_type) > 64
+            or not isinstance(fact.factory, str) or not fact.factory.strip() or len(fact.factory) > 64
+            or not isinstance(fact.boundary, Boundary)
+            or not isinstance(fact.badge, str)
             or not fact.badge.strip() or len(fact.badge) > 80
             or (state.factory, state.badge) != (fact.factory, fact.badge)):
         raise ContractError("Unresolved identity or mismatched stream")
-    if fact.at.tzinfo is None or fact.at.utcoffset() is None:
+    if not isinstance(fact.at, datetime) or fact.at.tzinfo is None or fact.at.utcoffset() is None:
         raise ContractError("Timestamp requires a timezone")
+    if state.last_at is not None and (
+        not isinstance(state.last_at, datetime)
+        or state.last_at.tzinfo is None
+        or state.last_at.utcoffset() is None
+    ):
+        raise ContractError("Opening state timestamp requires a timezone")
     if state.last_at is not None and fact.at < state.last_at:
         raise ContractError("Late source fact; reconcile before delivery")
     if (not state.inside_company and (state.activity is not None or state.inside_cell)
