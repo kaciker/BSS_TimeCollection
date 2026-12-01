@@ -48,5 +48,20 @@ export function EventInspector({ detail, onClose }: { detail: EventDetail; onClo
       <h4>Recorded request</h4><Json value={attempt.request_payload} />
       <h4>Recorded response</h4><Json value={attempt.response_payload} />
     </details>)}
+    <h3>Derived Oracle messages ({detail.derived_messages?.length ?? 0})</h3>
+    <p className="muted">Each derived request is separate from the physical punch. Payloads and responses below are the exact stored bytes represented as JSON; ambiguous results require reconciliation.</p>
+    {!detail.derived_messages?.length && <p className="empty-state">No derived Oracle messages are linked to this physical punch.</p>}
+    {detail.derived_messages?.map(message => <details className="attempt-detail" key={message.id}>
+      <summary>#{message.sequence} {message.direction} · {dateLabel(message.event_at)} · {message.delivery_status} · {message.attempt_count} attempts</summary>
+      <p>requestNumber: <code>{message.request_number}</code> · Oracle request ID: {message.oracle_request_id ?? "—"} · Oracle event ID: {message.oracle_event_id ?? "—"}</p>
+      <p>Mapping revision: <code>{message.mapping_revision}</code> · SHA-256: <code>{message.payload_sha256}</code></p>
+      <h4>Frozen request payload</h4><Json value={message.payload} />
+      {message.attempts.map(attempt => <details className="attempt-detail" key={attempt.id}>
+        <summary>Attempt {attempt.attempt_number} · {dateLabel(attempt.started_at)} · {attempt.result} · HTTP {attempt.http_status ?? "—"}</summary>
+        <p>Endpoint: <code>{attempt.endpoint}</code> · Finished: {dateLabel(attempt.finished_at)} · {attempt.duration_ms} ms · retryable {String(attempt.retryable)} · ambiguous {String(attempt.ambiguous)}</p>
+        {attempt.error_message && <p className="inline-error">{attempt.error_message}</p>}
+        <h5>Recorded request</h5><Json value={attempt.request_payload} /><h5>Recorded response</h5><Json value={attempt.response_payload} />
+      </details>)}
+    </details>)}
   </section>;
 }

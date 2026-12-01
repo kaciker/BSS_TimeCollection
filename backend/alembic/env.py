@@ -26,6 +26,7 @@ from app.models import (
     OracleCell,
     OraclePayrollTimeType,
     OracleMappingRecoveryAudit,
+    OracleActivitySource, OracleActivityMessage, OracleActivityAttempt, OracleActivityState, OracleActivitySettings,
 )  # noqa: F401
 
 config = context.config

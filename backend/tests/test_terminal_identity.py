@@ -33,6 +33,11 @@ def test_concurrent_activation_has_exactly_one_consumer():
     base = os.environ["IDENTITY_TEST_BASE_URL"]
     prefix = f"TEST-RACE-{uuid4().hex[:12]}"
     with httpx.Client(base_url=base, timeout=20) as client:
+        login = client.post("/api/v1/admin/auth/login", json={
+            "username": os.environ.get("ADMIN_USERNAME", "admin"),
+            "password": os.environ["IDENTITY_TEST_ADMIN_PASSWORD"],
+        })
+        assert login.status_code == 200, login.text
         for effect in ("ENTER", "EXIT"):
             code = f"{prefix}-{effect}"
             response = client.post("/api/v1/admin/actions", json={
@@ -41,7 +46,8 @@ def test_concurrent_activation_has_exactly_one_consumer():
             assert response.status_code == 201, response.text
         response = client.post("/api/v1/admin/terminals", json={
             "code":prefix,"name":"Concurrent activation test","external_device_id":prefix,
-            "action_codes":[f"{prefix}-ENTER",f"{prefix}-EXIT"],
+            "factory_code":"ARGANDA",
+            "perimeter_only": True,
         })
         assert response.status_code == 201, response.text
         for _ in range(5):

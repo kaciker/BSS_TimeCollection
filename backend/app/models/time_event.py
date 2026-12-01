@@ -51,6 +51,8 @@ class TimeEvent(Base):
     oracle_machine_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     oracle_cell_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
+    # LEGACY rows preserve the existing sender contract; DERIVED rows are never eligible for it.
+    delivery_contract: Mapped[str] = mapped_column(String(16), default="LEGACY", server_default="LEGACY", nullable=False)
     delivery_status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

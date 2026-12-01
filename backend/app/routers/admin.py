@@ -209,6 +209,7 @@ def _action_read(action: Action, db: Session) -> ActionRead:
         oracle_supplier_event=action.oracle_supplier_event,
         state_effect=action.state_effect,
         oracle_payroll_time_type=action.oracle_payroll_time_type,
+        oracle_activity_mode=action.oracle_activity_mode,
         oracle_ready=action_ready,
         oracle_mapping_error="; ".join(mapping_errors)[:255] or None,
         oracle_attributes=action.oracle_attributes or {},
@@ -563,6 +564,7 @@ def create_action(payload: ActionCreate, db: Session = Depends(get_db)):
         state_effect=payload.state_effect.value,
         oracle_payroll_time_type=payload.oracle_payroll_time_type,
         oracle_attributes=payload.oracle_attributes,
+        oracle_activity_mode=payload.oracle_activity_mode,
         display_order=payload.display_order,
         requires_subaction=payload.requires_subaction,
         visual_key=payload.visual_key,
@@ -613,6 +615,8 @@ def update_action(action_code: str, payload: ActionSettings, db: Session = Depen
     action.oracle_payroll_time_type = payroll_type
     if "oracle_attributes" in supplied_fields:
         action.oracle_attributes = payload.oracle_attributes
+    if "oracle_activity_mode" in supplied_fields:
+        action.oracle_activity_mode = payload.oracle_activity_mode
     if "display_order" in supplied_fields:
         action.display_order = payload.display_order
     if "requires_subaction" in supplied_fields:

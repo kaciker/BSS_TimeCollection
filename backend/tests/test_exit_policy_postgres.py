@@ -15,6 +15,7 @@ from app.db.base import Base
 from app.domain.enums import IdentificationMethod
 from app.models.action import Action
 from app.models.exit_policy import policies
+from app.models.factory import Factory
 from app.models.terminal import Terminal
 from app.models.time_event import TimeEvent
 from app.models.transmission_attempt import TransmissionAttempt
@@ -55,7 +56,7 @@ def test_postgres_fresh_migration_and_legacy_adoption(pg_schema):
     migrate(url)
     migrate(url)
     with engine.connect() as c:
-        assert c.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0011_action_visibility'
+        assert c.execute(text('SELECT version_num FROM alembic_version')).scalar_one()=='0028_oracle_activity_outbox'
         assert c.execute(text('SELECT mode FROM exit_policies')).scalar_one()=='DISABLED'
     with pytest.raises(Exception):
         with engine.begin() as c:c.execute(text("INSERT INTO exit_policies (terminal_id,mode) VALUES (NULL,'SAME_TERMINAL')"))
@@ -86,6 +87,8 @@ def test_postgres_concurrent_policy_upserts_and_persistence(pg_schema):
         with ThreadPoolExecutor(max_workers=12) as pool:list(pool.map(save,range(12)))
     round(None)
     with Session(engine) as db:
+        db.add(Factory(code='ARGANDA', name='ARGANDA', timezone='UTC', active=True))
+        db.flush()
         terminal=Terminal(code='OVERRIDE',name='Override',external_device_id='OVERRIDE',factory_code='ARGANDA',active=False)
         db.add(terminal);db.commit();terminal_id=terminal.id
     round(terminal_id)
@@ -104,6 +107,8 @@ def test_postgres_concurrent_capture_serializes_badge_and_rejects_without_oracle
     engine,url=pg_schema
     migrate(url)
     with Session(engine) as db:
+        db.add(Factory(code='ARGANDA', name='ARGANDA', timezone='UTC', active=True))
+        db.flush()
         enter=Action(code='ENTER',label='Entry',supplier_device_event='ENTER',state_effect='ENTER')
         leave=Action(code='EXIT',label='Exit',supplier_device_event='EXIT',state_effect='EXIT')
         a=Terminal(code='A',name='A',external_device_id='A',factory_code='ARGANDA',actions=[enter,leave])

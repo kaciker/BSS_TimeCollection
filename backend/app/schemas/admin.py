@@ -122,6 +122,7 @@ class ActionSettings(BaseModel):
     state_effect: StateEffect
     oracle_payroll_time_type: str | None = Field(default=None, max_length=120)
     oracle_attributes: dict[str, Any] = Field(default_factory=dict)
+    oracle_activity_mode: Literal["TRANSITION", "END"] | None = None
     display_order: int = Field(default=100, ge=0, le=100000)
     visual_key: str | None = Field(default=None, max_length=64, pattern=r"^[a-z0-9-]+$")
     requires_subaction: bool = False
@@ -144,6 +145,7 @@ class ActionRead(BaseModel):
     oracle_ready: bool = False
     oracle_mapping_error: str | None = None
     oracle_attributes: dict[str, Any]
+    oracle_activity_mode: str | None = None
     display_order: int
     requires_subaction: bool
     parent_action_code: str | None

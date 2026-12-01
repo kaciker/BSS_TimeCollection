@@ -140,6 +140,15 @@ class OracleClient:
 
     def send(self, event: TimeEvent, db=None) -> DeliveryResult:
         payload = self.build_payload(event, db=db)
+        return self.send_payload(payload)
+
+    def send_payload(self, payload: dict[str, Any]) -> DeliveryResult:
+        """Send one prevalidated, immutable one-event Oracle request."""
+        if not isinstance(payload, dict) or not isinstance(payload.get("timeEvents"), list) or len(payload["timeEvents"]) != 1:
+            raise OracleMappingError("Oracle activity transport requires exactly one timeEvent per request")
+        request_number = payload.get("requestNumber")
+        if not isinstance(request_number, str) or not request_number or len(request_number) > 80:
+            raise OracleMappingError("Oracle requestNumber is missing or exceeds 80 characters")
         started = monotonic()
         try:
             with httpx.Client(timeout=settings.oracle_timeout_seconds) as client:

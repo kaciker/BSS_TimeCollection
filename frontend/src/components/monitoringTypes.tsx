@@ -65,7 +65,9 @@ export interface CardState {
   event: EventSnapshot;
 }
 export interface Page<T> { items: T[]; total: number; factory_perimeter_enabled?: boolean }
-export interface EventDetail { event: EventSnapshot; attempts: Attempt[]; oracle_enabled: boolean; oracle_payload_preview: Record<string, unknown> | null; oracle_mapping_error?: string | null }
+export interface ActivityAttempt extends Omit<Attempt, "event_id"> { retryable: boolean; ambiguous: boolean; oracle_request_id: string | null; oracle_event_id: string | null }
+export interface ActivityMessage { id: number; request_number: string; sequence: number; ordinal: number; direction: string; event_at: string; delivery_status: string; attempt_count: number; payload: Record<string, unknown>; payload_sha256: string; mapping_revision: string; oracle_request_id: string | null; oracle_event_id: string | null; attempts: ActivityAttempt[] }
+export interface EventDetail { event: EventSnapshot; attempts: Attempt[]; oracle_enabled: boolean; oracle_payload_preview: Record<string, unknown> | null; oracle_mapping_error?: string | null; derived_messages?: ActivityMessage[] }
 const EVENT_TIME_ZONE = "Europe/Madrid";
 
 export const dateLabel = (value: string | null, locale = "en-GB") => value

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.admin import EventRead
 
@@ -83,9 +83,45 @@ class AttemptPage(BaseModel):
     total: int
 
 
+class ActivityAttemptRead(BaseModel):
+    id: int
+    attempt_number: int
+    started_at: datetime
+    finished_at: datetime
+    endpoint: str
+    http_status: int | None
+    result: str
+    retryable: bool
+    ambiguous: bool
+    duration_ms: int
+    request_payload: dict[str, Any]
+    response_payload: Any | None
+    error_message: str | None
+    oracle_request_id: str | None
+    oracle_event_id: str | None
+
+
+class ActivityMessageRead(BaseModel):
+    id: int
+    request_number: str
+    sequence: int
+    ordinal: int
+    direction: str
+    event_at: datetime
+    delivery_status: str
+    attempt_count: int
+    payload: dict[str, Any]
+    payload_sha256: str
+    mapping_revision: str
+    oracle_request_id: str | None
+    oracle_event_id: str | None
+    attempts: list[ActivityAttemptRead]
+
+
 class EventDetail(BaseModel):
     event: EventSnapshot
     attempts: list[AttemptRead]
     oracle_enabled: bool
     oracle_payload_preview: dict[str, Any] | None
     oracle_mapping_error: str | None = None
+    derived_messages: list[ActivityMessageRead] = Field(default_factory=list)
