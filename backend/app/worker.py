@@ -101,6 +101,7 @@ def claim_next_event() -> str | None:
     with SessionLocal() as db:
         statement = (
             select(TimeEvent)
+            .where(TimeEvent.delivery_contract == "LEGACY")
             .where(TimeEvent.delivery_status.in_([DeliveryStatus.PENDING.value, DeliveryStatus.RETRY.value]))
             .where(or_(TimeEvent.next_attempt_at.is_(None), TimeEvent.next_attempt_at <= now))
             .order_by(TimeEvent.created_at)
@@ -118,6 +119,7 @@ def claim_next_event() -> str | None:
             candidate = db.scalar(select(TimeEvent).where(TimeEvent.id == candidate_id).with_for_update(skip_locked=True))
             if (
                 candidate is not None
+                and candidate.delivery_contract == "LEGACY"
                 and candidate.delivery_status in {DeliveryStatus.PENDING.value, DeliveryStatus.RETRY.value}
                 and (candidate.next_attempt_at is None or candidate.next_attempt_at <= now)
                 and is_oracle_ready(candidate, db)
@@ -168,6 +170,8 @@ def main() -> None:
     next_mapping_recovery = 0.0
     try:
         recover_stale_events()
+        from app.services.oracle_activity_outbox import recover_stale_activity_messages
+        recover_stale_activity_messages(SessionLocal, settings.worker_stale_sending_seconds)
         client = OracleClient()
         while True:
             now_monotonic = time.monotonic()
@@ -237,6 +241,14 @@ def main() -> None:
                 except Exception:
                     logger.exception("Oracle mapping recovery cycle failed")
                 next_mapping_recovery = now_monotonic + 30.0
+
+            # The derived sender is an independent route. It is inert unless
+            # both code-level gates and the persisted operator control are ON.
+            try:
+                from app.services.oracle_activity_outbox import worker_activity_cycle
+                worker_activity_cycle(client, SessionLocal)
+            except Exception:
+                logger.exception("Derived Oracle activity worker cycle failed")
 
             if not settings.oracle_enabled:
                 time.sleep(max(settings.worker_poll_seconds, 1.0))

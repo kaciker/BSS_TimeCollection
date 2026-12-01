@@ -1,7 +1,7 @@
 """Deterministic, side-effect-free Oracle activity transition planner.
 
-This is the proposed separate IN/OUT contract. No live capture or delivery
-path imports this module until the HR Path mapping and cutover are approved.
+Planning is deterministic and side-effect free. Production callers must pass
+a reconciled stream and an explicitly approved mapping revision.
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,18 +35,19 @@ class Activity:
 
 @dataclass(frozen=True)
 class Contract:
-    # Company payroll type and attributes must be supplied by HR Path.
-    company_payroll_type: str
-    company_attributes: tuple[tuple[str, str], ...]
+    # Reserved for a future perimeter contract. No company mapping is enabled.
+    company_payroll_type: str | None = None
+    company_attributes: tuple[tuple[str, str], ...] = ()
     source_id: str = "HUT_TCD_SUPP1"
     in_event: str = "HUT_TCD_SUPP1_IN_2"
     out_event: str = "HUT_TCD_SUPP1_OUT_2"
 
     def __post_init__(self):
-        for value, limit in ((self.company_payroll_type, 150), (self.source_id, 40),
-                             (self.in_event, 40), (self.out_event, 40)):
+        for value, limit in ((self.source_id, 40), (self.in_event, 40), (self.out_event, 40)):
             if not isinstance(value, str) or not value.strip() or len(value) > limit:
                 raise ContractError("Missing or invalid explicit Oracle mapping")
+        if self.company_payroll_type is not None and (not self.company_payroll_type.strip() or len(self.company_payroll_type) > 150):
+            raise ContractError("Invalid company PayrollTimeType")
         if self.in_event == self.out_event:
             raise ContractError("IN and OUT codes must be distinct")
         names = set()
@@ -150,17 +151,18 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
         raise ContractError("Opening state timestamp requires a timezone")
     if state.last_at is not None and fact.at < state.last_at:
         raise ContractError("Late source fact; reconcile before delivery")
-    if (not state.inside_company and (state.activity is not None or state.inside_cell)
-            or state.inside_cell and state.activity is None):
+    if state.inside_cell and state.activity is None:
         raise ContractError("Inconsistent opening state")
-    if fact.boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT) and fact.next_activity is not None:
-        raise ContractError("Perimeter facts cannot open a cell activity")
+    if fact.boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT):
+        raise ContractError("Factory perimeter transmission is disabled")
 
     events: list[PlannedEvent] = []
     company, activity, cell = state.inside_company, state.activity, state.inside_cell
 
     def emit(direction: str, current: Activity | None = None):
         if current is None:
+            if contract.company_payroll_type is None:
+                raise ContractError("Factory perimeter transmission is disabled")
             payroll, attrs = contract.company_payroll_type, contract.company_attributes
         else:
             payroll = current.payroll_type
@@ -184,14 +186,14 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
         emit("IN")
         company = True
     elif fact.boundary == Boundary.CELL_IN:
-        if not company or cell or fact.next_activity is None:
+        if cell or fact.next_activity is None:
             raise ContractError("Unexpected cell IN or missing activity mapping")
         close_activity()
         activity = fact.next_activity
         emit("IN", activity)
         cell = True
     elif fact.boundary == Boundary.CELL_OUT:
-        if not company or not cell or activity is None:
+        if not cell or activity is None:
             raise ContractError("Cell OUT without open cell activity")
         close_activity()
         activity = fact.next_activity
@@ -199,13 +201,7 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
             emit("IN", activity)
         cell = False
     elif fact.boundary == Boundary.COMPANY_OUT:
-        if not company:
-            raise ContractError("Company OUT without company IN")
-        # If an atomic auto-cell EXIT already closed the activity, there is
-        # nothing to close twice. The adapter must order that linked fact first.
-        close_activity()
-        emit("OUT")
-        company = cell = False
+        raise ContractError("Factory perimeter transmission is disabled")
     else:
         raise ContractError("Unsupported source boundary")
 

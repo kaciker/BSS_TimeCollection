@@ -138,6 +138,19 @@ def _create_event(
         oracle_reporter_id = snapshot.person_id
         oracle_reporter_id_type = "BADGE"
 
+    from app.models.oracle_activity import OracleActivitySettings, OracleActivityState
+    from sqlalchemy import select as sql_select
+    activity_stream = None
+    if person_id:
+        activity_stream = db.scalar(sql_select(OracleActivityState).where(
+            OracleActivityState.factory_code == (terminal.factory_code or "DEFAULT"),
+            OracleActivityState.badge == person_id,
+        ))
+    activity_control = db.get(OracleActivitySettings, 1)
+    delivery_contract = "DERIVED" if (
+        activity_stream is not None and activity_stream.active_contract == "DERIVED"
+        and activity_control is not None and activity_control.enabled
+    ) else "LEGACY"
     event = TimeEvent(
         workshop_code=workshop.code if workshop else None,
         workshop_description=workshop.description if workshop else None,
@@ -179,6 +192,7 @@ def _create_event(
         oracle_mapping_error=None,
         # Keep capture available locally; events without a frozen Person ID
         # are held out of Oracle delivery for reconciliation.
+        delivery_contract=delivery_contract,
         delivery_status="PENDING",
     )
     if snapshot is not None:
@@ -207,6 +221,44 @@ def _create_event(
     errors = oracle_readiness_errors(event, db)
     event.oracle_mapping_error = "; ".join(errors)[:255] if errors else None
     db.add(event)
+    if delivery_contract == "DERIVED":
+        # The physical event and derived requests share this DB transaction.
+        # Planning errors never roll back or alter the local T&A punch.
+        db.flush()
+        try:
+            from app.models.oracle_activity import OracleActivitySettings
+            from app.services.oracle_activity_planner import Activity, Boundary, Contract, ContractError, Fact
+            from app.services.oracle_activity_outbox import plan_source_fact
+            payroll = event.oracle_payroll_time_type
+            activity = None
+            if action.state_effect == StateEffect.ENTER.value:
+                if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
+                    raise ContractError("ENTER activity mapping is incomplete")
+                activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
+                boundary = Boundary.CELL_IN
+            else:
+                if action.oracle_activity_mode not in {"TRANSITION", "END"}:
+                    raise ContractError("EXIT action requires an explicit Oracle activity classification")
+                boundary = Boundary.CELL_OUT
+                if action.oracle_activity_mode == "TRANSITION":
+                    if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
+                        raise ContractError("Transition activity mapping is incomplete")
+                    activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
+            control = db.get(OracleActivitySettings, 1)
+            revision = control.mapping_revision if control and control.mapping_revision else "unconfigured"
+            plan_source_fact(
+                db,
+                Fact(event.id, terminal.factory_code or "DEFAULT", person_id, event.event_datetime, boundary, activity),
+                Contract(None, ()), mapping_revision=revision,
+                source_payload={"physical_event_id": event.id, "action_code": action.code,
+                                "action_classification": action.oracle_activity_mode,
+                                "event_at": event.event_datetime.isoformat()},
+                cutover_after=activity_stream.cutover_after, physical_event_id=event.id,
+            )
+        except ContractError as exc:
+            if activity_stream is not None:
+                activity_stream.blocked_reason = str(exc)[:255]
+            event.oracle_mapping_error = (event.oracle_mapping_error or "")
     if commit:
         db.commit()
         db.refresh(event)

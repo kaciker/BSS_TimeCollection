@@ -84,6 +84,7 @@ export interface AdminAction {
   oracle_ready?: boolean;
   oracle_mapping_error?: string | null;
   oracle_attributes: Record<string, unknown>;
+  oracle_activity_mode?: "TRANSITION" | "END" | null;
   display_order: number;
   requires_subaction: boolean;
   parent_action_code?: string | null;

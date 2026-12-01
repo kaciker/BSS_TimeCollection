@@ -424,6 +424,8 @@ def event_detail(event_id: str, db: Session = Depends(get_db)):
     if event is None:
         raise HTTPException(404, "Event not found")
     attempts = db.scalars(select(TransmissionAttempt).where(TransmissionAttempt.event_id == event_id).order_by(TransmissionAttempt.attempt_number, TransmissionAttempt.id)).all()
+    from app.services.oracle_activity_outbox import activity_monitoring_for_physical_event
+    derived_messages = activity_monitoring_for_physical_event(db, event_id)
     try:
         preview = OracleClient().build_payload(event, db=db)
     except OracleMappingError:
@@ -444,4 +446,5 @@ def event_detail(event_id: str, db: Session = Depends(get_db)):
         oracle_enabled=settings.oracle_enabled,
         oracle_payload_preview=preview,
         oracle_mapping_error=mapping_error,
+        derived_messages=derived_messages,
     )

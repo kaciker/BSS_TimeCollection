@@ -122,6 +122,8 @@ def deliver_event(
 
 def validate_sendable_event(event: TimeEvent, client: OracleClient, db) -> dict:
     """Validate an event without persisting changes and return its exact payload."""
+    if getattr(event, "delivery_contract", "LEGACY") != "LEGACY":
+        raise ValueError("Derived-contract events cannot use the legacy Oracle sender")
     if event.delivery_status == "LOCAL_ONLY" or (
         event.terminal is not None and event.terminal.terminal_role != "CELL"
     ):

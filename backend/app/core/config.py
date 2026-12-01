@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     database_admin_test_enabled: bool = False
 
     oracle_enabled: bool = False
+    # Separate Oracle interval route; both switches are opt-in and default off.
+    oracle_activity_enabled: bool = False
+    oracle_activity_transmission_enabled: bool = False
+    oracle_activity_batch_size: int = 20
+    oracle_activity_factory_perimeter_enabled: bool = False
     oracle_base_url: str = "https://fa-eocc-dev2-saasfaprod1.fa.ocs.oraclecloud.com"
     oracle_api_path: str = "/hcmRestApi/resources/11.13.18.05/timeEventRequests"
     oracle_source_id: str = "HUT_TCD_SUPP1"

@@ -34,28 +34,52 @@ def types(events):
     return [(event.direction, event.payroll_type) for event in events]
 
 
-def test_complete_day_with_break_and_nonproductive_intervals():
-    state, events = sequence([
-        fact(0, Boundary.COMPANY_IN), fact(1, Boundary.CELL_IN, WORK),
-        fact(2, Boundary.CELL_OUT, NONPROD), fact(3, Boundary.CELL_IN, WORK),
-        fact(4, Boundary.CELL_OUT, BREAK), fact(5, Boundary.CELL_IN, WORK),
-        fact(6, Boundary.CELL_OUT), fact(7, Boundary.COMPANY_OUT),
-    ])
-    assert types(events) == [
-        ("IN", CONTRACT.company_payroll_type),
-        ("IN", WORK.payroll_type), ("OUT", WORK.payroll_type),
-        ("IN", NONPROD.payroll_type), ("OUT", NONPROD.payroll_type),
-        ("IN", WORK.payroll_type), ("OUT", WORK.payroll_type),
-        ("IN", BREAK.payroll_type), ("OUT", BREAK.payroll_type),
-        ("IN", WORK.payroll_type), ("OUT", WORK.payroll_type),
-        ("OUT", CONTRACT.company_payroll_type),
+def test_seven_physical_punches_produce_exactly_thirteen_messages():
+    # Dominik's November 27 fixture: the first seven physical cell punches
+    # alternate work/reason/work/reason/work/break/work. Every one of the six
+    # transitions closes the previous interval before opening the next.
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/oracle_activity/production_20261127_selected.json").read_text()
+    )
+    employee = fixture["employees"][0]
+    mapping = {"Workshop Entry ES": WORK, "Non-productive time ES": NONPROD, "Break ES": BREAK}
+    state = State("ARGANDA", f"TEST-BADGE-{employee['person_id']}")
+    events = []
+    selected = employee["cell_events"][:7]
+    for index, (time_text, action, effect, payroll) in enumerate(selected):
+        at = datetime.fromisoformat(f"2026-11-27T{time_text}+00:00")
+        boundary = Boundary.CELL_IN if effect == "ENTER" else Boundary.CELL_OUT
+        next_activity = mapping[payroll]
+        state, planned = plan_transition(
+            state, Fact(f"fixture-{index}", "ARGANDA", state.badge, at, boundary, next_activity), CONTRACT,
+        )
+        events.extend(planned)
+    assert len(selected) == 7
+    assert len(events) == 13
+    assert [event.direction for event in events] == [
+        "IN", "OUT", "IN", "OUT", "IN", "OUT", "IN",
+        "OUT", "IN", "OUT", "IN", "OUT", "IN",
     ]
-    assert not state.inside_company and state.activity is None and not state.inside_cell
-    assert len({event.request_number for event in events}) == len(events)
+    assert [event.payroll_type for event in events] == [
+        "Workshop Entry ES", "Workshop Entry ES", "Non-productive time ES",
+        "Non-productive time ES", "Workshop Entry ES", "Workshop Entry ES",
+        "Non-productive time ES", "Non-productive time ES", "Workshop Entry ES",
+        "Workshop Entry ES", "Break ES", "Break ES", "Workshop Entry ES",
+    ]
+    for physical_index in range(1, len(selected)):
+        # Every scan after the initial opening creates OUT then IN at precisely
+        # the source punch timestamp.
+        punch_at = datetime.fromisoformat(f"2026-11-27T{selected[physical_index][0]}+00:00")
+        pair = events[1 + 2 * (physical_index - 1): 3 + 2 * (physical_index - 1)]
+        assert [item.direction for item in pair] == ["OUT", "IN"]
+        assert pair[0].at == pair[1].at == punch_at
+    assert events[0].at == datetime.fromisoformat(f"2026-11-27T{selected[0][0]}+00:00")
+    assert all(event.payload()["timeEvents"][0]["reporterIdType"] == "BADGE" for event in events)
+    assert len({event.request_number for event in events}) == 13
 
 
 def test_two_messages_share_boundary_timestamp_but_have_distinct_stable_numbers():
-    state, _ = sequence([fact(0, Boundary.COMPANY_IN), fact(1, Boundary.CELL_IN, WORK)])
+    state, _ = sequence([fact(1, Boundary.CELL_IN, WORK)])
     boundary = fact(2, Boundary.CELL_OUT, BREAK)
     _, events = plan_transition(state, boundary, CONTRACT)
     _, repeat = plan_transition(state, boundary, CONTRACT)
@@ -77,48 +101,35 @@ def test_two_messages_share_boundary_timestamp_but_have_distinct_stable_numbers(
 def test_return_to_different_cell_closes_old_context():
     other = Activity("Workshop Entry ES", "439", "4392", "OTHER-CELL")
     state, events = sequence([
-        fact(0, Boundary.COMPANY_IN), fact(1, Boundary.CELL_IN, WORK),
-        fact(2, Boundary.CELL_OUT, BREAK), fact(3, Boundary.CELL_IN, other),
+        fact(1, Boundary.CELL_IN, WORK), fact(2, Boundary.CELL_OUT, BREAK),
+        fact(3, Boundary.CELL_IN, other),
     ])
     assert dict(events[-2].attributes)["CELL"] == "TEST-CELL"
     assert dict(events[-1].attributes)["CELL"] == "OTHER-CELL"
     assert state.activity == other
 
 
-def test_linked_auto_cell_exit_does_not_close_activity_twice():
-    _, events = sequence([
-        fact(0, Boundary.COMPANY_IN), fact(1, Boundary.CELL_IN, WORK),
-        fact(2, Boundary.CELL_OUT), fact(2, Boundary.COMPANY_OUT),
-    ])
-    assert types(events)[-2:] == [("OUT", WORK.payroll_type), ("OUT", CONTRACT.company_payroll_type)]
+def test_factory_perimeter_boundaries_are_rejected():
+    for boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT):
+        with pytest.raises(ContractError, match="perimeter transmission is disabled"):
+            plan_transition(State("TEST", "00123"), fact(1, boundary), CONTRACT)
 
 
-def test_company_out_closes_open_break_without_opening_new_work():
-    _, events = sequence([
-        fact(0, Boundary.COMPANY_IN), fact(1, Boundary.CELL_IN, WORK),
-        fact(2, Boundary.CELL_OUT, BREAK), fact(3, Boundary.COMPANY_OUT),
-    ])
-    assert types(events)[-2:] == [("OUT", BREAK.payroll_type), ("OUT", CONTRACT.company_payroll_type)]
-
-
-@pytest.mark.parametrize("boundary,activity", [
-    (Boundary.CELL_IN, WORK), (Boundary.CELL_OUT, BREAK),
-    (Boundary.COMPANY_OUT, None),
-])
-def test_missing_company_entry_is_not_invented(boundary, activity):
+def test_cell_exit_without_open_activity_is_rejected():
     with pytest.raises(ContractError):
-        plan_transition(State("TEST", "00123"), fact(1, boundary, activity), CONTRACT)
+        plan_transition(State("TEST", "00123"), fact(1, Boundary.CELL_OUT, BREAK), CONTRACT)
 
 
-def test_duplicate_company_in_and_late_fact_are_rejected():
-    state, _ = sequence([fact(1, Boundary.COMPANY_IN)])
+def test_late_fact_is_rejected():
+    state, _ = sequence([fact(2, Boundary.CELL_IN, WORK)])
     with pytest.raises(ContractError):
-        plan_transition(state, fact(2, Boundary.COMPANY_IN), CONTRACT)
-    with pytest.raises(ContractError):
-        plan_transition(state, fact(0, Boundary.CELL_IN, WORK), CONTRACT)
+        plan_transition(state, fact(1, Boundary.CELL_OUT, BREAK), CONTRACT)
 
 
-def test_company_requires_explicit_mapping():
+def test_company_perimeter_contract_has_no_implicit_mapping():
+    contract = Contract(None, ())
+    with pytest.raises(ContractError, match="perimeter transmission is disabled"):
+        plan_transition(State("TEST", "00123"), fact(1, Boundary.COMPANY_IN), contract)
     with pytest.raises(ContractError):
         Contract("", ())
     with pytest.raises(ContractError):
@@ -131,7 +142,7 @@ def test_contract_rejects_invalid_source_namespace_and_timestamp_state():
     with pytest.raises(ContractError):
         plan_transition(
             State("TEST", "00123"),
-            Fact("fact", "TEST", "00123", START, Boundary.COMPANY_IN, source_type=""),
+            Fact("fact", "TEST", "00123", START, Boundary.CELL_IN, WORK, source_type=""),
             CONTRACT,
         )
     with pytest.raises(ContractError):
@@ -174,57 +185,19 @@ def test_production_fixture_cell_interval_pairing_preserves_recorded_boundaries(
         assert employee["existing_delivery"]["cell_events"] == len(facts)
 
 
-def test_production_fixture_runs_through_isolated_planner_with_perimeter_boundaries():
+def test_fixture_acceptance_excludes_local_only_perimeter_messages():
     fixture = json.loads(
         (Path(__file__).parent / "fixtures/oracle_activity/production_20261127_selected.json").read_text()
     )
-    contract = Contract("SYNTHETIC COMPANY PRESENCE", ())
-    by_payroll = {
-        "Workshop Entry ES": WORK,
-        "Non-productive time ES": NONPROD,
-        "Break ES": BREAK,
-    }
-    for employee in fixture["employees"][:4]:
-        badge = f"TEST-BADGE-{employee['person_id']}"
-        state = State("ARGANDA", badge)
-        all_events = []
-        first_in = next(row for row in employee["perimeter_events"] if row[1] == "ENTER")
-        at = datetime.fromisoformat(f"2026-11-27T{first_in[0]}+00:00")
-        state, generated = plan_transition(
-            state,
-            Fact("perimeter-in", "ARGANDA", badge, at, Boundary.COMPANY_IN, source_type="SECURITY_DB"),
-            contract,
+    assert fixture["employees"][0]["existing_delivery"]["cell_events"] == 8
+    # Company perimeter movements and automatic cell exits remain local-only;
+    # their capture must not enter the derived Oracle outbox.
+    with pytest.raises(ContractError, match="perimeter transmission is disabled"):
+        plan_transition(
+            State("ARGANDA", "TEST-BADGE"),
+            Fact("local-gate", "ARGANDA", "TEST-BADGE", START, Boundary.COMPANY_IN, source_type="SECURITY_DB"),
+            CONTRACT,
         )
-        all_events.extend(generated)
-
-        for index, (time_text, action, effect, payroll) in enumerate(employee["cell_events"]):
-            at = datetime.fromisoformat(f"2026-11-27T{time_text}+00:00")
-            if effect == "ENTER":
-                boundary, activity = Boundary.CELL_IN, by_payroll[payroll]
-            else:
-                boundary = Boundary.CELL_OUT
-                activity = None if action in {"END_WORK", "Salida directa - No cell envent"} else by_payroll[payroll]
-            state, generated = plan_transition(
-                state,
-                Fact(f"cell-{employee['person_id']}-{index}", "ARGANDA", badge, at, boundary, activity),
-                contract,
-            )
-            all_events.extend(generated)
-
-        final_exit = next(row for row in employee["perimeter_events"] if row[1] == "EXIT")
-        at = datetime.fromisoformat(f"2026-11-27T{final_exit[0]}+00:00")
-        state, generated = plan_transition(
-            state,
-            Fact("perimeter-out", "ARGANDA", badge, at, Boundary.COMPANY_OUT, source_type="SECURITY_DB"),
-            contract,
-        )
-        all_events.extend(generated)
-        assert not state.inside_company and not state.inside_cell and state.activity is None
-        assert all(event.badge == badge for event in all_events)
-        assert all(event.payload()["timeEvents"][0]["reporterIdType"] == "BADGE" for event in all_events)
-        assert [event.at for event in all_events] == sorted(event.at for event in all_events)
-        assert all_events[0].direction == "IN" and all_events[0].payroll_type == "SYNTHETIC COMPANY PRESENCE"
-        assert all_events[-1].direction == "OUT" and all_events[-1].payroll_type == "SYNTHETIC COMPANY PRESENCE"
 
 
 def test_production_fixture_marks_perimeter_chatter_for_quarantine():
@@ -238,10 +211,10 @@ def test_production_fixture_marks_perimeter_chatter_for_quarantine():
 
 
 def test_request_number_includes_source_namespace():
-    time_fact = fact(1, Boundary.COMPANY_IN)
+    time_fact = fact(1, Boundary.CELL_IN, WORK)
     perimeter_fact = Fact(
         time_fact.source_id, time_fact.factory, time_fact.badge, time_fact.at,
-        time_fact.boundary, source_type="SECURITY_DB",
+        time_fact.boundary, WORK, source_type="SECURITY_DB",
     )
     assert _request_for_test(time_fact) != _request_for_test(perimeter_fact)
 

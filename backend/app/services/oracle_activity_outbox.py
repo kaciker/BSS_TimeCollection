@@ -1,0 +1,377 @@
+"""Transactional, opt-in planner and ordered delivery for derived Oracle messages.
+
+This module is deliberately separate from local T&A capture and legacy Oracle
+TimeEvent delivery. Producers may submit only newly captured, reconciled facts.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.integrations.oracle.client import OracleClient
+from app.models.oracle_activity import (
+    OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings,
+    OracleActivitySource, OracleActivityState,
+)
+from app.services.oracle_activity_planner import Activity, Contract, ContractError, Fact, State, plan_transition
+
+
+def _lock_stream(db: Session, factory: str, badge: str) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        key = int.from_bytes(hashlib.sha256(f"oracle-activity:{factory}:{badge}".encode()).digest()[:8], "big", signed=True)
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
+def _state(value: dict) -> State:
+    raw = dict(value or {})
+    activity = raw.get("activity")
+    if activity:
+        raw["activity"] = Activity(**activity)
+    if raw.get("last_at"):
+        raw["last_at"] = datetime.fromisoformat(raw["last_at"])
+        if raw["last_at"].tzinfo is None:
+            raw["last_at"] = raw["last_at"].replace(tzinfo=timezone.utc)
+    return State(**raw)
+
+
+def _state_json(value: State) -> dict:
+    return {
+        "factory": value.factory, "badge": value.badge,
+        "inside_company": value.inside_company, "inside_cell": value.inside_cell,
+        "activity": ({"payroll_type": value.activity.payroll_type, "work_area": value.activity.work_area,
+                      "machine": value.activity.machine, "cell": value.activity.cell} if value.activity else None),
+        "last_at": value.last_at.isoformat() if value.last_at else None,
+    }
+
+
+def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_revision: str,
+                     source_payload: dict, cutover_after: datetime | None = None,
+                     physical_event_id: str | None = None,
+                     physical_perimeter_event_id: str | None = None) -> tuple[OracleActivitySource, bool]:
+    """Atomically dedupe a new source fact, advance its stream and freeze requests.
+
+    Equal timestamps are accepted only in caller-supplied deterministic source
+    order. Producers must pass a completeness watermark before invoking this
+    operation; historical rows are never scanned or replayed here.
+    """
+    if not settings.oracle_activity_enabled:
+        raise ContractError("Derived Oracle activity integration is disabled")
+    if not mapping_revision or len(mapping_revision) > 80:
+        raise ContractError("A bounded mapping revision is required")
+    if cutover_after is None:
+        raise ContractError("An explicit cutover watermark is required")
+    if cutover_after.tzinfo is None:
+        raise ContractError("Cutover watermark requires a timezone")
+    if fact.at <= cutover_after:
+        raise ContractError("Source fact is at or before the explicit cutover")
+    _lock_stream(db, fact.factory, fact.badge)
+    duplicate = db.scalar(select(OracleActivitySource).where(
+        OracleActivitySource.factory_code == fact.factory, OracleActivitySource.badge == fact.badge,
+        OracleActivitySource.source_type == fact.source_type, OracleActivitySource.source_id == fact.source_id,
+    ))
+    if duplicate is not None:
+        return duplicate, False
+    stream = db.scalar(select(OracleActivityState).where(
+        OracleActivityState.factory_code == fact.factory, OracleActivityState.badge == fact.badge,
+    ).with_for_update())
+    if stream is None:
+        raise ContractError("No explicitly activated derived stream exists")
+    control = db.get(OracleActivitySettings, 1)
+    if stream.active_contract != "DERIVED" or control is None or not control.enabled:
+        raise ContractError("Stream is not explicitly cut over to the derived contract")
+    if stream.blocked_reason:
+        raise ContractError("Stream is blocked for reconciliation")
+    persisted_cutover = stream.cutover_after
+    if persisted_cutover is not None and persisted_cutover.tzinfo is None:
+        persisted_cutover = persisted_cutover.replace(tzinfo=timezone.utc)
+    if persisted_cutover is None or fact.at <= persisted_cutover:
+        raise ContractError("Source fact is at or before the persisted cutover watermark")
+    previous = _state(stream.state_json)
+    new_state, planned = plan_transition(previous, fact, contract)
+    source = OracleActivitySource(
+        factory_code=fact.factory, badge=fact.badge, source_type=fact.source_type,
+        source_id=fact.source_id, source_at=fact.at, source_payload=source_payload,
+        mapping_revision=mapping_revision, sequence=stream.next_source_sequence,
+        planning_status="PLANNED" if planned else "NOOP",
+    )
+    db.add(source)
+    db.flush()
+    for offset, item in enumerate(planned):
+        payload = item.payload()
+        frozen = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        db.add(OracleActivityMessage(
+            source_id=source.id, ordinal=item.ordinal, request_number=item.request_number,
+            physical_event_id=physical_event_id, physical_perimeter_event_id=physical_perimeter_event_id,
+            sequence=stream.next_sequence + offset, factory_code=fact.factory, badge=fact.badge,
+            event_at=item.at, direction=item.direction, payload=payload,
+            payload_sha256=hashlib.sha256(frozen).hexdigest(), mapping_revision=mapping_revision,
+            delivery_status="PENDING", attempt_count=0,
+        ))
+    stream.state_json = _state_json(new_state)
+    stream.last_at = fact.at
+    stream.next_sequence += len(planned)
+    stream.next_source_sequence += 1
+    return source, True
+
+
+def activate_stream(db: Session, factory: str, badge: str, *, effective_after: datetime,
+                    mapping_revision: str, reconciled: bool) -> OracleActivityState:
+    """Start a fresh stream after a verified boundary; preserve legacy queue rows."""
+    if not settings.oracle_activity_enabled:
+        raise ContractError("Derived Oracle activity integration is disabled")
+    if not reconciled or effective_after.tzinfo is None or not mapping_revision:
+        raise ContractError("Explicitly reconciled state, timezone boundary, and mapping revision are required")
+    _lock_stream(db, factory, badge)
+    settings_row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
+    if settings_row is not None and settings_row.enabled:
+        if settings_row.mapping_revision != mapping_revision:
+            raise ContractError("All streams must share one reviewed cutover and mapping revision")
+    stream = db.scalar(select(OracleActivityState).where(
+        OracleActivityState.factory_code == factory, OracleActivityState.badge == badge,
+    ).with_for_update())
+    if stream and stream.active_contract == "DERIVED":
+        raise ContractError("Stream is already on the derived contract")
+    if settings_row is not None and settings_row.enabled:
+        configured_cutover = settings_row.cutover_after
+        if configured_cutover is not None and configured_cutover.tzinfo is None:
+            configured_cutover = configured_cutover.replace(tzinfo=timezone.utc)
+        if configured_cutover != effective_after:
+            raise ContractError("All streams must share one reviewed cutover and mapping revision")
+    if stream is not None:
+        prior_sources = db.scalar(select(OracleActivitySource.id).where(
+            OracleActivitySource.factory_code == factory, OracleActivitySource.badge == badge,
+        ).limit(1))
+        prior_messages = db.scalar(select(OracleActivityMessage.id).where(
+            OracleActivityMessage.factory_code == factory, OracleActivityMessage.badge == badge,
+        ).limit(1))
+        if prior_sources or prior_messages:
+            raise ContractError("A stream with derived history cannot be reset or reactivated")
+    # Do not activate while an unresolved legacy queue exists for this badge.
+    from app.models.time_event import TimeEvent
+    legacy_pending = db.scalar(select(TimeEvent.id).where(
+        TimeEvent.person_id == badge, TimeEvent.delivery_contract == "LEGACY",
+        TimeEvent.delivery_status.in_(["PENDING", "RETRY", "SENDING", "UNKNOWN"]),
+    ).limit(1))
+    if legacy_pending:
+        raise ContractError("Legacy delivery queue must be reconciled before cutover")
+    if stream is None:
+        stream = OracleActivityState(factory_code=factory, badge=badge, state_json=_state_json(State(factory, badge)),
+            cutover_after=effective_after, next_sequence=1, next_source_sequence=1, active_contract="DERIVED")
+        db.add(stream)
+    else:
+        stream.active_contract = "DERIVED"
+        stream.cutover_after = effective_after
+        stream.state_json = _state_json(State(factory, badge))
+        stream.last_at = effective_after
+        stream.blocked_reason = None
+    if settings_row is None:
+        settings_row = OracleActivitySettings(id=1, enabled=False, transmission_enabled=False,
+                                             perimeter_transmission_enabled=False)
+        db.add(settings_row)
+    settings_row.enabled = True
+    settings_row.mapping_revision = mapping_revision
+    settings_row.cutover_after = effective_after
+    settings_row.activated_at = datetime.now(timezone.utc)
+    # Activation prepares the new route but never enables Oracle transmission.
+    settings_row.transmission_enabled = False
+    settings_row.perimeter_transmission_enabled = False
+    return stream
+
+
+def enable_activity_transmission(db: Session, *, reviewed: bool) -> None:
+    """Arm the sender only after a separately reviewed operational approval."""
+    if not reviewed or not settings.oracle_activity_enabled or not settings.oracle_activity_transmission_enabled:
+        raise ContractError("Derived Oracle transmission remains disabled")
+    row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
+    if row is None or not row.enabled or not row.mapping_revision:
+        raise ContractError("An activated stream and frozen mapping revision are required")
+    row.transmission_enabled = True
+    row.perimeter_transmission_enabled = False
+
+
+def disable_activity_transmission(db: Session) -> None:
+    row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
+    if row:
+        row.transmission_enabled = False
+
+
+def claim_next_activity_message(session_factory) -> int | None:
+    if not settings.oracle_activity_enabled:
+        return None
+    now = datetime.now(timezone.utc)
+    with session_factory() as db:
+        control = db.get(OracleActivitySettings, 1)
+        if (not control or not control.enabled or not control.transmission_enabled
+                or not control.mapping_revision or control.perimeter_transmission_enabled):
+            return None
+        stmt = select(OracleActivityMessage).where(
+            OracleActivityMessage.delivery_status.in_(["PENDING", "RETRY"]),
+            (OracleActivityMessage.next_attempt_at.is_(None) | (OracleActivityMessage.next_attempt_at <= now)),
+        ).order_by(OracleActivityMessage.sequence).with_for_update(skip_locked=True)
+        for message in db.scalars(stmt):
+            stream_active = db.scalar(select(OracleActivityState.id).where(
+                OracleActivityState.factory_code == message.factory_code,
+                OracleActivityState.badge == message.badge,
+                OracleActivityState.active_contract == "DERIVED",
+            ))
+            if not stream_active:
+                continue
+            predecessor = db.scalar(select(OracleActivityMessage.id).where(
+                OracleActivityMessage.factory_code == message.factory_code,
+                OracleActivityMessage.badge == message.badge,
+                OracleActivityMessage.sequence < message.sequence,
+                OracleActivityMessage.delivery_status != "SENT",
+            ).limit(1))
+            if predecessor:
+                continue
+            message.delivery_status = "SENDING"
+            message.next_attempt_at = now
+            message.attempt_count += 1
+            message_id = message.id
+            db.commit()
+            return message_id
+    return None
+
+
+def deliver_activity_message(message_id: int, client: OracleClient, session_factory) -> None:
+    with session_factory() as db:
+        message = db.scalar(select(OracleActivityMessage).where(
+            OracleActivityMessage.id == message_id,
+        ).with_for_update())
+        control = db.get(OracleActivitySettings, 1)
+        stream = db.scalar(select(OracleActivityState).where(
+            OracleActivityState.factory_code == message.factory_code,
+            OracleActivityState.badge == message.badge,
+        )) if message is not None else None
+        if (not message or message.delivery_status != "SENDING" or not control or not control.enabled
+                or not control.transmission_enabled or control.perimeter_transmission_enabled
+                or not stream or stream.active_contract != "DERIVED"):
+            if message and message.delivery_status == "SENDING":
+                message.delivery_status = "UNKNOWN"
+                message.next_attempt_at = None
+            db.commit()
+            return
+        started = datetime.now(timezone.utc)
+        # OracleClient.send_payload shares credential/TLS/response classification
+        # with the established one-event transport. Payload is immutable.
+        result = client.send_payload(message.payload)
+        finished = datetime.now(timezone.utc)
+        db.add(OracleActivityAttempt(
+            message_id=message.id, attempt_number=message.attempt_count, started_at=started,
+            finished_at=finished, endpoint=client.endpoint, http_status=result.status_code,
+            result=result.result, retryable=result.retryable, ambiguous=result.ambiguous,
+            duration_ms=result.duration_ms, request_payload=result.request_payload,
+            response_payload=result.response_payload, error_message=result.error_message,
+            oracle_request_id=result.oracle_request_id, oracle_event_id=result.oracle_event_id,
+        ))
+        message.delivery_status = result.result
+        if result.result == "SENT":
+            message.sent_at = finished
+            message.next_attempt_at = None
+            message.oracle_request_id = result.oracle_request_id
+            message.oracle_event_id = result.oracle_event_id
+        elif result.retryable:
+            message.next_attempt_at = finished + timedelta(seconds=min(5 * (2 ** (message.attempt_count - 1)), 600))
+        else:
+            message.next_attempt_at = None
+        db.commit()
+
+
+def worker_activity_cycle(client: OracleClient, session_factory) -> bool:
+    message_id = claim_next_activity_message(session_factory)
+    if message_id is None:
+        return False
+    try:
+        deliver_activity_message(message_id, client, session_factory)
+    except Exception:
+        # A crash after claim/network start is ambiguous; never blind-retry.
+        with session_factory() as db:
+            message = db.get(OracleActivityMessage, message_id)
+            if message and message.delivery_status == "SENDING":
+                claimed_at = message.next_attempt_at or datetime.now(timezone.utc)
+                message.delivery_status = "UNKNOWN"
+                message.next_attempt_at = None
+                now = datetime.now(timezone.utc)
+                db.add(OracleActivityAttempt(
+                    message_id=message.id, attempt_number=message.attempt_count,
+                    started_at=claimed_at, finished_at=now,
+                    endpoint=client.endpoint, http_status=None, result="UNKNOWN",
+                    retryable=False, ambiguous=True, duration_ms=0,
+                    request_payload=message.payload, response_payload=None,
+                    error_message="Transport raised after delivery claim; reconcile before retry",
+                ))
+                db.commit()
+        return True
+    return True
+
+
+def activity_monitoring_for_physical_event(db: Session, event_id: str) -> list[dict]:
+    """Return derived requests linked to a physical punch, oldest first."""
+    from app.models.oracle_activity import OracleActivityAttempt
+    rows = db.execute(select(OracleActivityMessage).where(
+        OracleActivityMessage.physical_event_id == event_id,
+    ).order_by(OracleActivityMessage.sequence, OracleActivityMessage.ordinal)).scalars().all()
+    return [{
+        "id": row.id, "request_number": row.request_number, "sequence": row.sequence,
+        "ordinal": row.ordinal, "direction": row.direction, "event_at": row.event_at,
+        "delivery_status": row.delivery_status, "attempt_count": row.attempt_count,
+        "payload": row.payload, "payload_sha256": row.payload_sha256,
+        "mapping_revision": row.mapping_revision, "oracle_request_id": row.oracle_request_id,
+        "oracle_event_id": row.oracle_event_id,
+        "attempts": [{
+            "id": attempt.id, "attempt_number": attempt.attempt_number,
+            "started_at": attempt.started_at, "finished_at": attempt.finished_at,
+            "endpoint": attempt.endpoint, "http_status": attempt.http_status,
+            "result": attempt.result, "retryable": attempt.retryable, "ambiguous": attempt.ambiguous,
+            "duration_ms": attempt.duration_ms, "request_payload": attempt.request_payload,
+            "response_payload": attempt.response_payload, "error_message": attempt.error_message,
+            "oracle_request_id": attempt.oracle_request_id, "oracle_event_id": attempt.oracle_event_id,
+        } for attempt in db.scalars(select(OracleActivityAttempt).where(
+            OracleActivityAttempt.message_id == row.id,
+        ).order_by(OracleActivityAttempt.attempt_number)).all()],
+    } for row in rows]
+
+
+def recover_stale_activity_messages(session_factory, stale_seconds: int = 300) -> int:
+    # Keep the independent route completely inert in the normal legacy setup.
+    # In particular, worker startup must not open an outbox transaction unless
+    # the derived planner is explicitly configured for this installation.
+    if not settings.oracle_activity_enabled or not settings.oracle_activity_transmission_enabled:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(stale_seconds, 1))
+    with session_factory() as db:
+        stale = db.scalars(select(OracleActivityMessage).where(
+            OracleActivityMessage.delivery_status == "SENDING",
+        ).with_for_update(skip_locked=True)).all()
+        changed = 0
+        for message in stale:
+            claimed_at = message.next_attempt_at
+            if claimed_at is not None and claimed_at.tzinfo is None:
+                claimed_at = claimed_at.replace(tzinfo=timezone.utc)
+            # No durable pre-send claim time means the operation may have crossed
+            # the network boundary before process death: quarantine as UNKNOWN.
+            if claimed_at is None or claimed_at <= cutoff:
+                message.delivery_status = "UNKNOWN"
+                message.next_attempt_at = None
+                existing_attempt = db.scalar(select(OracleActivityAttempt.id).where(
+                    OracleActivityAttempt.message_id == message.id,
+                    OracleActivityAttempt.attempt_number == message.attempt_count,
+                ))
+                if not existing_attempt:
+                    finished = datetime.now(timezone.utc)
+                    db.add(OracleActivityAttempt(
+                        message_id=message.id, attempt_number=message.attempt_count,
+                        started_at=claimed_at or finished, finished_at=finished,
+                        endpoint=OracleClient().endpoint, http_status=None,
+                        result="UNKNOWN", retryable=False, ambiguous=True,
+                        duration_ms=0, request_payload=message.payload,
+                        response_payload=None,
+                        error_message="Worker restarted with an in-flight request; reconcile before retry",
+                    ))
+                changed += 1
+        db.commit()
+        return changed
