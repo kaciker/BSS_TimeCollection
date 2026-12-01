@@ -1,5 +1,6 @@
 """PostgreSQL locking and schema persistence for Oracle activity delivery."""
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
@@ -10,13 +11,25 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from app.db.base import Base
 from app.core.config import settings
-from app.models.oracle_activity import OracleActivityMessage, OracleActivitySettings, OracleActivitySource, OracleActivityState
-from app.services.oracle_activity_outbox import activate_stream, claim_next_activity_message, plan_source_fact
+from app.models.oracle_activity import OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings, OracleActivitySource, OracleActivityState
+from app.services.oracle_activity_outbox import (
+    activate_stream, claim_next_activity_message, plan_source_fact,
+    recover_stale_activity_messages,
+)
 from app.services.oracle_activity_planner import Activity, Boundary, Contract, Fact
 
 pytestmark = pytest.mark.skipif(not os.environ.get("ACTIVITY_TEST_DATABASE_URL"), reason="Requires isolated PostgreSQL")
+
+
+def migrate(url):
+    result = subprocess.run(
+        ["alembic", "upgrade", "head"],
+        env={**os.environ, "DATABASE_URL": url.render_as_string(hide_password=False)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeypatch):
@@ -34,9 +47,9 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
     activity = Activity("Test Work", "439", "4391", "54T")
     contract = Contract(None, ())
     try:
-        Base.metadata.create_all(engine)
-        with engine.begin() as conn:
-            conn.execute(text("INSERT INTO oracle_activity_settings (id,enabled,transmission_enabled,perimeter_transmission_enabled) VALUES (1,true,false,false)"))
+        migrate(test_url)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0028_oracle_activity_outbox"
         with Session(engine) as db:
             activate_stream(db, "F1", "B1", effective_after=at, mapping_revision="pg-test-r1", reconciled=True)
             db.commit()
@@ -82,6 +95,21 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
         with Session(engine) as db:
             messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
             assert [message.delivery_status for message in messages] == ["SENDING", "PENDING"]
+            messages[0].next_attempt_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            db.commit()
+
+        # Recovery is also transactional on the migrated PostgreSQL schema:
+        # an interrupted send is quarantined as UNKNOWN, audited once, and
+        # cannot allow a later message in its stream to overtake it.
+        assert recover_stale_activity_messages(lambda: Session(engine), stale_seconds=1) == 1
+        with Session(engine) as db:
+            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            assert [message.delivery_status for message in messages] == ["UNKNOWN", "PENDING"]
+            attempt = db.scalar(select(OracleActivityAttempt).where(
+                OracleActivityAttempt.message_id == messages[0].id,
+            ))
+            assert attempt is not None and attempt.result == "UNKNOWN" and attempt.ambiguous
+        assert claim_next_activity_message(lambda: Session(engine)) is None
     finally:
         engine.dispose()
         with admin.begin() as conn:

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from test_exit_policy_postgres import pg_schema, migrate
 from app.domain.enums import IdentificationMethod
 from app.models.action import Action
+from app.models.factory import Factory
 from app.models.terminal import Terminal
 from app.models.time_event import TimeEvent
 from app.models.perimeter import FactoryPerimeterEvent, FactoryPerimeterSettings
@@ -28,6 +29,9 @@ def test_perimeter_upgrade_downgrade_preserves_legacy_data(pg_schema):
     with engine.begin() as c:
         c.execute(text("INSERT INTO terminals (code,name,external_device_id,identification_mode,reporter_id_type,oracle_attributes,active,created_at,updated_at) VALUES ('LEGACY','Legacy','LEGACY','BOTH','BADGE','{}',true,now(),now())"))
         before = c.execute(text('SELECT row_to_json(t)::text FROM terminals t')).scalar_one()
+    migrate(url, '0020_observed_reader')
+    with engine.begin() as c:
+        c.execute(text("UPDATE terminals SET factory_code = 'ARGANDA' WHERE code = 'LEGACY'"))
     migrate(url)
     with engine.connect() as c:
         assert c.execute(text('SELECT terminal_role,factory_code FROM terminals')).one() == ('CELL','ARGANDA')
@@ -36,6 +40,9 @@ def test_perimeter_upgrade_downgrade_preserves_legacy_data(pg_schema):
     assert result.returncode == 0, result.stderr
     with engine.connect() as c:
         assert c.execute(text('SELECT row_to_json(t)::text FROM terminals t')).scalar_one() == before
+    migrate(url, '0020_observed_reader')
+    with engine.begin() as c:
+        c.execute(text("UPDATE terminals SET factory_code = 'ARGANDA' WHERE code = 'LEGACY'"))
     migrate(url)
 
 
@@ -43,12 +50,14 @@ def test_concurrent_gate_and_cell_scans_are_atomic(pg_schema):
     engine, url = pg_schema
     migrate(url)
     with Session(engine) as db:
+        db.add(Factory(code='ARGANDA', name='ARGANDA', timezone='UTC', active=True))
+        db.flush()
         enter = Action(code='START',label='Start',supplier_device_event='START',state_effect='ENTER')
         leave = Action(code='AUTO_EXIT_FACTORY_PERIMETER',label='Automatic perimeter exit',supplier_device_event='AUTO_EXIT',state_effect='EXIT')
         db.add_all([
-            Terminal(code='CELL',name='Cell',external_device_id='CELL',actions=[enter,leave]),
-            Terminal(code='GATE',name='Gate',external_device_id='GATE',terminal_role='PERIMETER_BOTH'),
-            Terminal(code='EXIT',name='Exit',external_device_id='EXIT',terminal_role='PERIMETER_EXIT'),
+            Terminal(code='CELL',name='Cell',external_device_id='CELL',factory_code='ARGANDA',actions=[enter,leave]),
+            Terminal(code='GATE',name='Gate',external_device_id='GATE',factory_code='ARGANDA',terminal_role='PERIMETER_BOTH'),
+            Terminal(code='EXIT',name='Exit',external_device_id='EXIT',factory_code='ARGANDA',terminal_role='PERIMETER_EXIT'),
             FactoryPerimeterSettings(factory_code='ARGANDA',enabled=True,dedup_enabled=True,dedup_seconds=5,auto_exit_action_code=leave.code),
         ])
         db.commit()
