@@ -1,8 +1,6 @@
 """Isolated persistence and mocked transport tests for the derived outbox."""
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
-from threading import Barrier
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -160,29 +158,6 @@ def test_worker_is_default_off_and_blocks_later_messages_until_predecessor_sent(
         db.get(OracleActivityMessage, first).delivery_status = "SENT"
         db.commit()
     assert claim_next_activity_message(factory) is not None
-
-
-def test_concurrent_claims_never_claim_two_messages_from_one_stream(outbox_db, monkeypatch):
-    _, factory = outbox_db
-    with factory() as db:
-        activate(db)
-        add(db, AT + timedelta(minutes=1), "p1", Boundary.CELL_IN, WORK)
-        add(db, AT + timedelta(minutes=2), "p2", Boundary.CELL_OUT, BREAK)
-        db.commit()
-        db.get(OracleActivitySettings, 1).transmission_enabled = True
-        db.commit()
-    monkeypatch.setattr(worker.settings, "oracle_activity_enabled", True)
-    monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
-    barrier = Barrier(8)
-    def claim(_):
-        barrier.wait()
-        return claim_next_activity_message(factory)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        claimed = list(pool.map(claim, range(8)))
-    # SQLite does not implement SELECT FOR UPDATE SKIP LOCKED. It still
-    # exercises independent sessions; the PostgreSQL advisory-lock variant
-    # below verifies the production concurrency guarantee.
-    assert len([value for value in claimed if value is not None]) >= 1
 
 
 def test_sequential_claims_are_mutually_exclusive_per_stream(outbox_db, monkeypatch):
