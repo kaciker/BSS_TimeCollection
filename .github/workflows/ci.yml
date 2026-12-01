@@ -7,6 +7,28 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bss_test
+          POSTGRES_PASSWORD: bss_test
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U bss_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+        ports:
+          - 5432:5432
+    env:
+      POLICY_TEST_DATABASE_URL: postgresql+psycopg://bss_test:bss_test@127.0.0.1:5432/bss_policy_test
+      ACTIVITY_TEST_DATABASE_URL: postgresql+psycopg://bss_test:bss_test@127.0.0.1:5432/bss_activity_test
+      DATABASE_URL: postgresql+psycopg://bss_test:bss_test@127.0.0.1:5432/bss_identity_test
+      IDENTITY_TEST_BASE_URL: http://127.0.0.1:8000
+      IDENTITY_TEST_ADMIN_PASSWORD: ci-admin-password
+      ADMIN_PASSWORD_HASH: pbkdf2_sha256$120000$Y2ktYWRtaW4tc2FsdA$YAHAVOtQ_anMlVgm3M8ruO_7ntwmzsrRpx3Hic3BHDs
+      ADMIN_SESSION_SECRET: ci-only-admin-session-secret-32-bytes-minimum
     defaults:
       run:
         working-directory: backend
@@ -16,7 +38,35 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements.txt
+      - name: Create isolated PostgreSQL databases
+        run: |
+          PGPASSWORD=bss_test psql -h 127.0.0.1 -U bss_test -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE bss_policy_test' \
+            -c 'CREATE DATABASE bss_activity_test' \
+            -c 'CREATE DATABASE bss_identity_test'
+      - name: Migrate and start isolated terminal API
+        run: |
+          alembic upgrade head
+          PGPASSWORD=bss_test psql -h 127.0.0.1 -U bss_test -d bss_identity_test -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO factories (code, name, timezone, active) VALUES ('ARGANDA', 'ARGANDA', 'UTC', true)"
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/bss-identity-api.log 2>&1 &
+          echo $! > /tmp/bss-identity-api.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/api/v1/health/ready >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/bss-identity-api.log
+          exit 1
       - run: pytest -q
+      - name: Show isolated terminal API log
+        if: always()
+        run: cat /tmp/bss-identity-api.log || true
+      - name: Stop isolated terminal API
+        if: always()
+        run: |
+          test ! -f /tmp/bss-identity-api.pid || kill "$(cat /tmp/bss-identity-api.pid)" || true
 
   frontend:
     runs-on: ubuntu-latest
