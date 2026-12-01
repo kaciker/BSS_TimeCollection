@@ -19,9 +19,11 @@ from app.services.oracle_activity_planner import Activity, Boundary, Contract, F
 pytestmark = pytest.mark.skipif(not os.environ.get("ACTIVITY_TEST_DATABASE_URL"), reason="Requires isolated PostgreSQL")
 
 
-def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock():
+def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeypatch):
     url = make_url(os.environ["ACTIVITY_TEST_DATABASE_URL"])
     assert url.database == "bss_activity_test", "Only the isolated activity test database is allowed"
+    monkeypatch.setattr(settings, "oracle_activity_enabled", True)
+    monkeypatch.setattr(settings, "oracle_activity_transmission_enabled", False)
     admin = create_engine(url)
     schema = "activity_test_" + uuid4().hex
     with admin.begin() as conn:
@@ -69,24 +71,17 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock():
             )
             db.get(OracleActivitySettings, 1).transmission_enabled = True
             db.commit()
-        old_planner = settings.oracle_activity_enabled
-        old_sender = settings.oracle_activity_transmission_enabled
-        settings.oracle_activity_enabled = True
-        settings.oracle_activity_transmission_enabled = True
-        try:
-            barrier = Barrier(8)
-            def claim(_):
-                barrier.wait()
-                return claim_next_activity_message(lambda: Session(engine))
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                claimed = list(pool.map(claim, range(8)))
-            assert len([value for value in claimed if value is not None]) == 1
-            with Session(engine) as db:
-                messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
-                assert [message.delivery_status for message in messages] == ["SENDING", "PENDING"]
-        finally:
-            settings.oracle_activity_enabled = old_planner
-            settings.oracle_activity_transmission_enabled = old_sender
+        monkeypatch.setattr(settings, "oracle_activity_transmission_enabled", True)
+        barrier = Barrier(8)
+        def claim(_):
+            barrier.wait()
+            return claim_next_activity_message(lambda: Session(engine))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            claimed = list(pool.map(claim, range(8)))
+        assert len([value for value in claimed if value is not None]) == 1
+        with Session(engine) as db:
+            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            assert [message.delivery_status for message in messages] == ["SENDING", "PENDING"]
     finally:
         engine.dispose()
         with admin.begin() as conn:
