@@ -14,6 +14,7 @@ class OracleActivitySource(Base):
     source_id: Mapped[str] = mapped_column(String(200), nullable=False)
     source_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     source_payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    domain: Mapped[str] = mapped_column(String(16), nullable=False, default="WORKSTATION")
     mapping_revision: Mapped[str] = mapped_column(String(80), nullable=False)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     planning_status: Mapped[str] = mapped_column(String(16), nullable=False, default="PLANNED")
@@ -21,7 +22,7 @@ class OracleActivitySource(Base):
     outbox = relationship("OracleActivityMessage", back_populates="source", cascade="all, delete-orphan")
     __table_args__ = (
         UniqueConstraint("factory_code", "badge", "source_type", "source_id", name="uq_oracle_activity_source_identity"),
-        UniqueConstraint("factory_code", "badge", "sequence", name="uq_oracle_activity_source_sequence"),
+        UniqueConstraint("factory_code", "badge", "domain", "sequence", name="uq_oracle_activity_source_domain_sequence"),
         Index("ix_oracle_activity_source_stream", "factory_code", "badge", "source_at", "sequence"),
     )
 
@@ -37,6 +38,7 @@ class OracleActivityMessage(Base):
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     factory_code: Mapped[str] = mapped_column(String(64), nullable=False)
     badge: Mapped[str] = mapped_column(String(80), nullable=False)
+    domain: Mapped[str] = mapped_column(String(16), nullable=False, default="WORKSTATION")
     event_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     direction: Mapped[str] = mapped_column(String(3), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
@@ -52,7 +54,7 @@ class OracleActivityMessage(Base):
     attempts = relationship("OracleActivityAttempt", back_populates="message", cascade="all, delete-orphan")
     __table_args__ = (
         UniqueConstraint("source_id", "ordinal", name="uq_oracle_activity_source_ordinal"),
-        UniqueConstraint("factory_code", "badge", "sequence", name="uq_oracle_activity_message_sequence"),
+        UniqueConstraint("factory_code", "badge", "domain", "sequence", name="uq_oracle_activity_message_domain_sequence"),
         CheckConstraint("direction IN ('IN','OUT')", name="ck_oracle_activity_direction"),
         CheckConstraint("delivery_status IN ('PENDING','SENDING','RETRY','SENT','REJECTED','UNKNOWN')", name="ck_oracle_activity_status"),
         Index("ix_oracle_activity_delivery", "delivery_status", "next_attempt_at", "factory_code", "badge", "sequence"),
@@ -93,6 +95,8 @@ class OracleActivityState(Base):
     next_source_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     active_contract: Mapped[str] = mapped_column(String(16), nullable=False, default="LEGACY")
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workstation_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    company_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     __table_args__ = (
         UniqueConstraint("factory_code", "badge", name="uq_oracle_activity_state_stream"),
         CheckConstraint("active_contract IN ('LEGACY','DERIVED')", name="ck_oracle_activity_contract"),
@@ -110,5 +114,4 @@ class OracleActivitySettings(Base):
     cutover_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_oracle_activity_settings_singleton"),
-        CheckConstraint("NOT perimeter_transmission_enabled", name="ck_oracle_activity_factory_perimeter_disabled"),
     )

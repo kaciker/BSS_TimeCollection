@@ -446,6 +446,15 @@ def mirror_external_event(
     except ValueError:
         return False
 
+    # `reporter_id` is a SECURITY_DB reader/card representation.  Resolve it
+    # before persisting or planning; Company Time must use only the canonical
+    # employee Badge ID, never the raw RFID/card number.
+    try:
+        identity = resolve_person_identity(badge)
+    except PersonIdentityError as exc:
+        logger.warning("SECURITY_DB movement identity unresolved category=%s", exc.category)
+        identity = None
+
     event_id = _snapshot_event_uuid(config.factory_code, item)
     if db.get(FactoryPerimeterEvent, event_id) is not None:
         return False
@@ -511,11 +520,13 @@ def mirror_external_event(
             if auto_event is not None:
                 db.flush()
 
-    db.add(
-        FactoryPerimeterEvent(
+    perimeter_event = FactoryPerimeterEvent(
             id=event_id,
             factory_code=config.factory_code,
             reporter_id=badge,
+            source_person_id=identity.source_person_id if identity else None,
+            person_id=identity.person_id if identity else None,
+            credential_id=identity.credential_id if identity else None,
             terminal_id=terminal.id,
             direction=direction,
             event_datetime=event_time,
@@ -531,7 +542,10 @@ def mirror_external_event(
             source_unique_key=item.get("unique_key"),
             auto_cell_exit_event_id=auto_event.id if auto_event else None,
         )
-    )
+    db.add(perimeter_event)
+    db.flush()
+    from app.services.oracle_activity_outbox import plan_perimeter_fact
+    plan_perimeter_fact(db, perimeter_event)
     return True
 
 

@@ -18,6 +18,7 @@ class Boundary(str, Enum):
     COMPANY_OUT = "COMPANY_OUT"
     CELL_IN = "CELL_IN"
     CELL_OUT = "CELL_OUT"
+    CELL_TRANSITION = "CELL_TRANSITION"
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class State:
     activity: Activity | None = None
     inside_cell: bool = False
     last_at: datetime | None = None
+    company_last_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -143,18 +145,13 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
         raise ContractError("Unresolved identity or mismatched stream")
     if not isinstance(fact.at, datetime) or fact.at.tzinfo is None or fact.at.utcoffset() is None:
         raise ContractError("Timestamp requires a timezone")
-    if state.last_at is not None and (
-        not isinstance(state.last_at, datetime)
-        or state.last_at.tzinfo is None
-        or state.last_at.utcoffset() is None
-    ):
+    domain_last_at = state.company_last_at if fact.boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT) else state.last_at
+    if domain_last_at is not None and (not isinstance(domain_last_at, datetime) or domain_last_at.tzinfo is None or domain_last_at.utcoffset() is None):
         raise ContractError("Opening state timestamp requires a timezone")
-    if state.last_at is not None and fact.at < state.last_at:
+    if domain_last_at is not None and fact.at < domain_last_at:
         raise ContractError("Late source fact; reconcile before delivery")
     if state.inside_cell and state.activity is None:
         raise ContractError("Inconsistent opening state")
-    if fact.boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT):
-        raise ContractError("Factory perimeter transmission is disabled")
 
     events: list[PlannedEvent] = []
     company, activity, cell = state.inside_company, state.activity, state.inside_cell
@@ -192,17 +189,22 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
         activity = fact.next_activity
         emit("IN", activity)
         cell = True
-    elif fact.boundary == Boundary.CELL_OUT:
+    elif fact.boundary in (Boundary.CELL_OUT, Boundary.CELL_TRANSITION):
         if not cell or activity is None:
             raise ContractError("Cell OUT without open cell activity")
         close_activity()
         activity = fact.next_activity
         if activity is not None:
             emit("IN", activity)
-        cell = False
+        cell = fact.boundary == Boundary.CELL_TRANSITION and activity is not None
     elif fact.boundary == Boundary.COMPANY_OUT:
-        raise ContractError("Factory perimeter transmission is disabled")
+        if not company:
+            raise ContractError("Company OUT without preceding company IN")
+        emit("OUT")
+        company = False
     else:
         raise ContractError("Unsupported source boundary")
 
-    return State(fact.factory, fact.badge, company, activity, cell, fact.at), tuple(events)
+    return State(fact.factory, fact.badge, company, activity, cell,
+                 fact.at if fact.boundary not in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT) else state.last_at,
+                 fact.at if fact.boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT) else state.company_last_at), tuple(events)

@@ -49,7 +49,7 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
     try:
         migrate(test_url)
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0028_oracle_activity_outbox"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_oracle_domain_holds"
         with Session(engine) as db:
             activate_stream(db, "F1", "B1", effective_after=at, mapping_revision="pg-test-r1", reconciled=True)
             db.commit()
@@ -68,6 +68,26 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
         with Session(engine) as db:
             assert len(db.scalars(select(OracleActivitySource)).all()) == 1
             assert len(db.scalars(select(OracleActivityMessage)).all()) == 1
+
+        # Company and workstation have independent source clocks and delivery
+        # order. A delayed perimeter import after workstation capture remains
+        # valid and preserves the canonical BADGE identity.
+        monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+        company = Contract("Company Time ES", ())
+        with Session(engine) as db:
+            plan_source_fact(
+                db, Fact("company-in", "F1", "B1", at + timedelta(seconds=30), Boundary.COMPANY_IN,
+                         source_type="SQLSERVER_SECURITY_DB"),
+                company, mapping_revision="pg-test-r1", source_payload={"canonical_badge": "B1"}, cutover_after=at,
+            )
+            db.commit()
+        with Session(engine) as db:
+            company_rows = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.domain == "COMPANY")).all()
+            assert len(company_rows) == 1
+            payload = company_rows[0].payload["timeEvents"][0]
+            assert payload["reporterId"] == "B1"
+            assert payload["timeEventAttributes"] == [{"name": "PayrollTimeType", "value": "Company Time ES"}]
 
         # Independent real PostgreSQL connections exercise the atomic claim
         # and per-stream predecessor guard. Exactly one worker can claim the
@@ -93,7 +113,12 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
             claimed = list(pool.map(claim, range(8)))
         assert len([value for value in claimed if value is not None]) == 1
         with Session(engine) as db:
-            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            # Company is intentionally an independent pending stream.  Assert
+            # claim/recovery only over the workstation domain: it must still
+            # serialize its own predecessor and cannot be overtaken.
+            messages = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.domain == "WORKSTATION"
+            ).order_by(OracleActivityMessage.sequence)).all()
             assert [message.delivery_status for message in messages] == ["SENDING", "PENDING"]
             messages[0].next_attempt_at = datetime.now(timezone.utc) - timedelta(hours=1)
             db.commit()
@@ -103,7 +128,9 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
         # cannot allow a later message in its stream to overtake it.
         assert recover_stale_activity_messages(lambda: Session(engine), stale_seconds=1) == 1
         with Session(engine) as db:
-            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            messages = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.domain == "WORKSTATION"
+            ).order_by(OracleActivityMessage.sequence)).all()
             assert [message.delivery_status for message in messages] == ["UNKNOWN", "PENDING"]
             attempt = db.scalar(select(OracleActivityAttempt).where(
                 OracleActivityAttempt.message_id == messages[0].id,

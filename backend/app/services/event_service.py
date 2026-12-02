@@ -239,7 +239,7 @@ def _create_event(
             else:
                 if action.oracle_activity_mode not in {"TRANSITION", "END"}:
                     raise ContractError("EXIT action requires an explicit Oracle activity classification")
-                boundary = Boundary.CELL_OUT
+                boundary = Boundary.CELL_TRANSITION if action.oracle_activity_mode == "TRANSITION" else Boundary.CELL_OUT
                 if action.oracle_activity_mode == "TRANSITION":
                     if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                         raise ContractError("Transition activity mapping is incomplete")
@@ -257,7 +257,7 @@ def _create_event(
             )
         except ContractError as exc:
             if activity_stream is not None:
-                activity_stream.blocked_reason = str(exc)[:255]
+                activity_stream.workstation_blocked_reason = str(exc)[:255]
             event.oracle_mapping_error = (event.oracle_mapping_error or "")
     if commit:
         db.commit()
