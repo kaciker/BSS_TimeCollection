@@ -124,6 +124,9 @@ def validate_sendable_event(event: TimeEvent, client: OracleClient, db) -> dict:
     """Validate an event without persisting changes and return its exact payload."""
     if getattr(event, "delivery_contract", "LEGACY") != "LEGACY":
         raise ValueError("Derived-contract events cannot use the legacy Oracle sender")
+    from app.services.oracle_activity_outbox import automatic_factory
+    if event.terminal is not None and automatic_factory(event.terminal.factory_code):
+        raise ValueError("Legacy replay is disabled for the automatic Oracle factory")
     if event.delivery_status == "LOCAL_ONLY" or (
         event.terminal is not None and event.terminal.terminal_role != "CELL"
     ):

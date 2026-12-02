@@ -111,6 +111,13 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     )
     db.add(source)
     db.flush()
+    # Production SessionLocal has autoflush=False. Allocate the pair's
+    # sequence once, so OUT and IN cannot get the same sequence number.
+    last_sequence = db.scalar(select(OracleActivityMessage.sequence).where(
+        OracleActivityMessage.factory_code == fact.factory,
+        OracleActivityMessage.badge == fact.badge,
+        OracleActivityMessage.domain == source_domain,
+    ).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0
     for offset, item in enumerate(planned):
         payload = item.payload()
         frozen = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -118,7 +125,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
             source_id=source.id, ordinal=item.ordinal, request_number=item.request_number,
             physical_event_id=physical_event_id, physical_perimeter_event_id=physical_perimeter_event_id,
             domain=item.domain,
-            sequence=(db.scalar(select(OracleActivityMessage.sequence).where(OracleActivityMessage.factory_code == fact.factory, OracleActivityMessage.badge == fact.badge, OracleActivityMessage.domain == item.domain).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0) + 1, factory_code=fact.factory, badge=fact.badge,
+            sequence=last_sequence + offset + 1, factory_code=fact.factory, badge=fact.badge,
             event_at=item.at, direction=item.direction, payload=payload,
             payload_sha256=hashlib.sha256(frozen).hexdigest(), mapping_revision=mapping_revision,
             delivery_status="PENDING", attempt_count=0,
@@ -127,6 +134,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     stream.last_at = fact.at
     stream.next_sequence += len(planned)
     stream.next_source_sequence += 1
+    db.flush()
     return source, True
 
 
@@ -343,7 +351,7 @@ def plan_automatic_perimeter_fact(db: Session, event) -> None:
         if not payroll or not payroll.active:
             raise ContractError("Company Time ES is not active in the Oracle catalogue")
         stream, control, cutoff = automatic_stream(db, event.factory_code, event.person_id, at, "COMPANY")
-        if event.direction == "EXIT" and _state(stream.state_json).inside_cell:
+        if event.direction == "EXIT" and _state(stream.state_json).activity is not None:
             _record_automatic_perimeter_error(db, event, "Factory OUT leaves workstation activity unchanged")
         boundary = Boundary.COMPANY_IN if event.direction == "ENTER" else Boundary.COMPANY_OUT
         plan_source_fact(db, Fact(str(event.id), event.factory_code, event.person_id, at,
@@ -574,11 +582,12 @@ def worker_activity_cycle(client: OracleClient, session_factory) -> bool:
     return True
 
 
-def activity_monitoring_for_physical_event(db: Session, event_id: str) -> list[dict]:
+def activity_monitoring_for_physical_event(db: Session, event_id: str, *, perimeter: bool = False) -> list[dict]:
     """Return derived requests linked to a physical punch, oldest first."""
     from app.models.oracle_activity import OracleActivityAttempt
+    column = OracleActivityMessage.physical_perimeter_event_id if perimeter else OracleActivityMessage.physical_event_id
     rows = db.execute(select(OracleActivityMessage).where(
-        OracleActivityMessage.physical_event_id == event_id,
+        column == event_id,
     ).order_by(OracleActivityMessage.sequence, OracleActivityMessage.ordinal)).scalars().all()
     return [{
         "id": row.id, "request_number": row.request_number, "sequence": row.sequence,

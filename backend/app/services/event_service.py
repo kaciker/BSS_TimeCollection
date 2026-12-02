@@ -246,7 +246,8 @@ def _create_event(
                 (admin_config.mapping_json or {}).get("workstation_actions", {}).get(action.code) if admin_config else None
             )
             if not action_mapping or not action_mapping.get("mode"):
-                raise ContractError("Action has no configured Oracle activity mapping")
+                raise ContractError("Action has no configured Oracle activity mapping" if automatic
+                                    else "Action is not included in the reviewed Model B mapping")
             if not automatic and db.scalar(sql_select(OracleActivityEligibility.id).where(
                 OracleActivityEligibility.factory_code == (terminal.factory_code or "DEFAULT"),
                 OracleActivityEligibility.badge == person_id,
@@ -270,6 +271,8 @@ def _create_event(
                         or cell.machine_code != machine.code):
                     raise ContractError("Activity Oracle structure mapping is inactive or inconsistent")
             if action.state_effect == StateEffect.ENTER.value:
+                if automatic and mode != "ENTER":
+                    raise ContractError("ENTER action requires an ENTER Oracle mapping")
                 if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                     raise ContractError("ENTER activity mapping is incomplete")
                 activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
