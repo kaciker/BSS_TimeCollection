@@ -22,14 +22,14 @@ is per factory, badge, and domain.
 
 ## Per-factory automatic closure
 
-`factory_perimeter_settings.auto_cell_exit_enabled` defaults to `true` for
-upgrade compatibility.  When false, perimeter control remains active but a
-factory EXIT neither creates a cell TimeEvent nor an artificial workstation
-Oracle OUT.  The physical factory exit is retained and any open workstation
-activity remains an explicit monitoring/reconciliation exception.
+For ARGANDA under Model B, a factory EXIT never creates a cell TimeEvent or an
+artificial workstation Oracle OUT, regardless of the auto-close setting or
+which Oracle process/transmission domain is enabled. The physical factory exit
+is retained and any open workstation activity remains an explicit
+monitoring/reconciliation exception. Other factory behavior continues to use
+`factory_perimeter_settings.auto_cell_exit_enabled`.
 
-ARGANDA must be explicitly set to `false` only during the authorized cutover;
-the migration does not alter its live setting.
+The migration does not alter ARGANDA's live perimeter configuration.
 
 ## Activation safeguards
 
