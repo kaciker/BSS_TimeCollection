@@ -113,7 +113,12 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
             claimed = list(pool.map(claim, range(8)))
         assert len([value for value in claimed if value is not None]) == 1
         with Session(engine) as db:
-            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            # Company is intentionally an independent pending stream.  Assert
+            # claim/recovery only over the workstation domain: it must still
+            # serialize its own predecessor and cannot be overtaken.
+            messages = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.domain == "WORKSTATION"
+            ).order_by(OracleActivityMessage.sequence)).all()
             assert [message.delivery_status for message in messages] == ["SENDING", "PENDING"]
             messages[0].next_attempt_at = datetime.now(timezone.utc) - timedelta(hours=1)
             db.commit()
@@ -123,7 +128,9 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
         # cannot allow a later message in its stream to overtake it.
         assert recover_stale_activity_messages(lambda: Session(engine), stale_seconds=1) == 1
         with Session(engine) as db:
-            messages = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+            messages = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.domain == "WORKSTATION"
+            ).order_by(OracleActivityMessage.sequence)).all()
             assert [message.delivery_status for message in messages] == ["UNKNOWN", "PENDING"]
             attempt = db.scalar(select(OracleActivityAttempt).where(
                 OracleActivityAttempt.message_id == messages[0].id,
