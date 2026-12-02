@@ -236,9 +236,20 @@ def automatic_factory(factory: str) -> bool:
     return bool(configured and configured == factory)
 
 
-def automatic_terminal(factory: str, terminal: str) -> bool:
-    codes = {code.strip() for code in settings.oracle_activity_automatic_terminals.split(",") if code.strip()}
-    return automatic_factory(factory) and ("*" in codes or terminal in codes)
+def automatic_terminal(db: Session, terminal) -> bool:
+    """Use the existing Oracle structural configuration, not a second roster."""
+    from app.services.oracle_catalogue import structure_mapping_errors
+    if (not automatic_factory(terminal.factory_code or "DEFAULT")
+            or terminal.terminal_role != "CELL"
+            or not terminal.active or terminal.deleted_at is not None):
+        return False
+    line = terminal.project_line
+    branch = line.subworkshop if line else None
+    workshop = branch.workshop if branch else None
+    if not (line and branch and workshop and line.active and branch.active and workshop.active):
+        return False
+    return not structure_mapping_errors(db, work_area=workshop.oracle_work_area_code,
+        machine=branch.oracle_machine_code, cell=line.oracle_cell_code)
 
 
 def _automatic_cutover() -> datetime:
