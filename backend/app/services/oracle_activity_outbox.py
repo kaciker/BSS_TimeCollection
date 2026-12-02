@@ -14,8 +14,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.integrations.oracle.client import OracleClient
 from app.models.oracle_activity import (
-    OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings,
-    OracleActivitySource, OracleActivityState,
+    OracleActivityAdminConfig, OracleActivityAttempt, OracleActivityAudit, OracleActivityEligibility, OracleActivityLegacyDisposition, OracleActivityMessage,
+    OracleActivitySettings, OracleActivitySource, OracleActivityState,
 )
 from app.services.oracle_activity_planner import Activity, Contract, ContractError, Fact, State, plan_transition
 
@@ -60,14 +60,14 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     order. Producers must pass a completeness watermark before invoking this
     operation; historical rows are never scanned or replayed here.
     """
-    if not settings.oracle_activity_enabled:
-        raise ContractError("Derived Oracle activity integration is disabled")
     if not mapping_revision or len(mapping_revision) > 80:
         raise ContractError("A bounded mapping revision is required")
     if cutover_after is None:
         raise ContractError("An explicit cutover watermark is required")
-    if cutover_after.tzinfo is None:
-        raise ContractError("Cutover watermark requires a timezone")
+    if cutover_after.tzinfo is None or cutover_after.utcoffset() is None:
+        # SQLite drops timezone metadata on round trips; production PostgreSQL
+        # retains it. Persisted values are UTC by contract in either backend.
+        cutover_after = cutover_after.replace(tzinfo=timezone.utc)
     if fact.at <= cutover_after:
         raise ContractError("Source fact is at or before the explicit cutover")
     _lock_stream(db, fact.factory, fact.badge)
@@ -82,10 +82,14 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     ).with_for_update())
     if stream is None:
         raise ContractError("No explicitly activated derived stream exists")
-    control = db.get(OracleActivitySettings, 1)
-    if stream.active_contract != "DERIVED" or control is None or not control.enabled:
-        raise ContractError("Stream is not explicitly cut over to the derived contract")
     is_company = fact.boundary.name.startswith("COMPANY_")
+    control = db.get(OracleActivitySettings, 1)
+    admin_config = db.get(OracleActivityAdminConfig, 1)
+    domain_active = stream.company_active if is_company else stream.workstation_active
+    if (stream.active_contract != "DERIVED" or not domain_active or control is None or not control.enabled
+            or admin_config is None or admin_config.mapping_revision != mapping_revision
+            or control.mapping_revision != mapping_revision):
+        raise ContractError("Stream is not explicitly cut over to the derived contract")
     if stream.company_blocked_reason if is_company else stream.workstation_blocked_reason:
         raise ContractError("Stream is blocked for reconciliation")
     persisted_cutover = stream.cutover_after
@@ -93,15 +97,14 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
         persisted_cutover = persisted_cutover.replace(tzinfo=timezone.utc)
     if persisted_cutover is None or fact.at <= persisted_cutover:
         raise ContractError("Source fact is at or before the persisted cutover watermark")
-    if is_company and not settings.oracle_activity_factory_perimeter_enabled:
-        raise ContractError("Factory perimeter integration is disabled")
     previous = _state(stream.state_json)
     new_state, planned = plan_transition(previous, fact, contract)
+    source_domain = "COMPANY" if is_company else "WORKSTATION"
     source = OracleActivitySource(
         factory_code=fact.factory, badge=fact.badge, source_type=fact.source_type,
         source_id=fact.source_id, source_at=fact.at, source_payload=source_payload,
-        domain="COMPANY" if is_company else "WORKSTATION", mapping_revision=mapping_revision,
-        sequence=(db.scalar(select(OracleActivitySource.sequence).where(OracleActivitySource.factory_code == fact.factory, OracleActivitySource.badge == fact.badge, OracleActivitySource.domain == ("COMPANY" if is_company else "WORKSTATION")).order_by(OracleActivitySource.sequence.desc()).limit(1)) or 0) + 1,
+        domain=source_domain, mapping_revision=mapping_revision,
+        sequence=(db.scalar(select(OracleActivitySource.sequence).where(OracleActivitySource.factory_code == fact.factory, OracleActivitySource.badge == fact.badge, OracleActivitySource.domain == source_domain).order_by(OracleActivitySource.sequence.desc()).limit(1)) or 0) + 1,
         planning_status="PLANNED" if planned else "NOOP",
     )
     db.add(source)
@@ -112,8 +115,8 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
         db.add(OracleActivityMessage(
             source_id=source.id, ordinal=item.ordinal, request_number=item.request_number,
             physical_event_id=physical_event_id, physical_perimeter_event_id=physical_perimeter_event_id,
-            domain="COMPANY" if is_company else "WORKSTATION",
-            sequence=(db.scalar(select(OracleActivityMessage.sequence).where(OracleActivityMessage.factory_code == fact.factory, OracleActivityMessage.badge == fact.badge, OracleActivityMessage.domain == ("COMPANY" if is_company else "WORKSTATION")).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0) + offset + 1, factory_code=fact.factory, badge=fact.badge,
+            domain=item.domain,
+            sequence=(db.scalar(select(OracleActivityMessage.sequence).where(OracleActivityMessage.factory_code == fact.factory, OracleActivityMessage.badge == fact.badge, OracleActivityMessage.domain == item.domain).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0) + 1, factory_code=fact.factory, badge=fact.badge,
             event_at=item.at, direction=item.direction, payload=payload,
             payload_sha256=hashlib.sha256(frozen).hexdigest(), mapping_revision=mapping_revision,
             delivery_status="PENDING", attempt_count=0,
@@ -126,11 +129,10 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
 
 
 def activate_stream(db: Session, factory: str, badge: str, *, effective_after: datetime,
-                    mapping_revision: str, reconciled: bool) -> OracleActivityState:
+                    mapping_revision: str, reconciled: bool, workstation: bool = True,
+                    company: bool = False) -> OracleActivityState:
     """Start a fresh stream after a verified boundary; preserve legacy queue rows."""
-    if not settings.oracle_activity_enabled:
-        raise ContractError("Derived Oracle activity integration is disabled")
-    if not reconciled or effective_after.tzinfo is None or not mapping_revision:
+    if not reconciled or effective_after.tzinfo is None or not mapping_revision or not (workstation or company):
         raise ContractError("Explicitly reconciled state, timezone boundary, and mapping revision are required")
     _lock_stream(db, factory, badge)
     settings_row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
@@ -159,9 +161,12 @@ def activate_stream(db: Session, factory: str, badge: str, *, effective_after: d
             raise ContractError("A stream with derived history cannot be reset or reactivated")
     # Do not activate while an unresolved legacy queue exists for this badge.
     from app.models.time_event import TimeEvent
+    disposition = select(OracleActivityLegacyDisposition.event_id).where(
+        OracleActivityLegacyDisposition.disposition.in_(("EXCLUDED_TEST", "QUARANTINED_HISTORICAL")))
     legacy_pending = db.scalar(select(TimeEvent.id).where(
         TimeEvent.person_id == badge, TimeEvent.delivery_contract == "LEGACY",
         TimeEvent.delivery_status.in_(["PENDING", "RETRY", "SENDING", "UNKNOWN"]),
+        ~TimeEvent.id.in_(disposition),
     ).limit(1))
     if legacy_pending:
         raise ContractError("Legacy delivery queue must be reconciled before cutover")
@@ -172,11 +177,20 @@ def activate_stream(db: Session, factory: str, badge: str, *, effective_after: d
     else:
         stream.active_contract = "DERIVED"
         stream.cutover_after = effective_after
-        stream.state_json = _state_json(State(factory, badge))
-        stream.last_at = effective_after
+        state = _state(stream.state_json)
+        if workstation:
+            state = State(factory, badge, state.inside_company, state.activity, state.inside_cell,
+                          effective_after, state.company_last_at)
+        if company:
+            state = State(factory, badge, state.inside_company, state.activity, state.inside_cell,
+                          state.last_at, effective_after)
+        stream.state_json = _state_json(state)
+        stream.last_at = state.last_at
         stream.blocked_reason = None
         stream.company_blocked_reason = None
         stream.workstation_blocked_reason = None
+    stream.workstation_active = workstation
+    stream.company_active = company
     if settings_row is None:
         settings_row = OracleActivitySettings(id=1, enabled=False, transmission_enabled=False,
                                              perimeter_transmission_enabled=False)
@@ -187,18 +201,20 @@ def activate_stream(db: Session, factory: str, badge: str, *, effective_after: d
     settings_row.activated_at = datetime.now(timezone.utc)
     # Activation prepares the new route but never enables Oracle transmission.
     settings_row.transmission_enabled = False
+    settings_row.workstation_transmission_enabled = False
     settings_row.perimeter_transmission_enabled = False
     return stream
 
 
 def enable_activity_transmission(db: Session, *, reviewed: bool, company_time_reviewed: bool = False) -> None:
     """Arm the sender only after a separately reviewed operational approval."""
-    if not reviewed or not settings.oracle_activity_enabled or not settings.oracle_activity_transmission_enabled:
+    if not reviewed or not settings.oracle_activity_enabled:
         raise ContractError("Derived Oracle transmission remains disabled")
     row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
     if row is None or not row.enabled or not row.mapping_revision:
         raise ContractError("An activated stream and frozen mapping revision are required")
-    row.transmission_enabled = True
+    row.transmission_enabled = bool(reviewed and settings.oracle_activity_transmission_enabled)
+    row.workstation_transmission_enabled = row.transmission_enabled
     # Company Time is an independent, separately reviewed source.  The
     # default preserves the PR #55 hold even when workstation delivery is
     # deliberately armed.
@@ -225,15 +241,48 @@ def plan_perimeter_fact(db: Session, perimeter_event) -> None:
     control = db.get(OracleActivitySettings, 1)
     if not control or not control.enabled or not control.mapping_revision:
         return
+    admin_config = db.get(OracleActivityAdminConfig, 1)
+    if db.scalar(select(OracleActivityEligibility.id).where(
+        OracleActivityEligibility.factory_code == perimeter_event.factory_code,
+        OracleActivityEligibility.badge == badge,
+        OracleActivityEligibility.eligible.is_(True))) is None:
+        return
     from app.services.oracle_activity_planner import Boundary
     at = perimeter_event.effective_event_datetime or perimeter_event.event_datetime
+    previous = _state(stream.state_json)
+    if (perimeter_event.direction == "EXIT" and stream.workstation_active
+            and stream.workstation_blocked_reason is None and previous.inside_cell):
+        reason = "Factory OUT found an incomplete workstation activity; reconcile an explicit Workstation OUT"
+        stream.workstation_blocked_reason = reason
+        db.add(OracleActivityAudit(
+            action="WORKSTATION_RECONCILIATION_REQUIRED",
+            actor="system:factory-perimeter",
+            at=at,
+            detail={
+                "factory_code": perimeter_event.factory_code,
+                "badge": badge,
+                "perimeter_event_id": perimeter_event.id,
+                "source_system": perimeter_event.source_system,
+                "workstation_last_at": previous.last_at.isoformat() if previous.last_at else None,
+                "workstation_activity": _state_json(previous)["activity"],
+                "reason": reason,
+            },
+        ))
+    company_domain = stream.company_active
+    if not company_domain:
+        return
+    if company_domain and (not admin_config or not admin_config.company_time_reviewed):
+        stream.company_blocked_reason = "Company Time mapping has not been separately reviewed"
+        company_domain = False
+    if perimeter_event.direction == "ENTER" and not company_domain:
+        return
+    boundary = Boundary.COMPANY_IN if perimeter_event.direction == "ENTER" else Boundary.COMPANY_OUT
     try:
         plan_source_fact(
             db,
             Fact(str(perimeter_event.id), perimeter_event.factory_code, badge, at,
-                 Boundary.COMPANY_IN if perimeter_event.direction == "ENTER" else Boundary.COMPANY_OUT,
-                 source_type=perimeter_event.source_system or "FACTORY_PERIMETER"),
-            Contract("Company Time ES", ()), mapping_revision=control.mapping_revision,
+                 boundary, source_type=perimeter_event.source_system or "FACTORY_PERIMETER"),
+            Contract((admin_config.mapping_json or {}).get("company_payroll_type") if company_domain else None, ()), mapping_revision=control.mapping_revision,
             source_payload={"physical_perimeter_event_id": perimeter_event.id,
                             "source_system": perimeter_event.source_system,
                             "direction": perimeter_event.direction, "event_at": at.isoformat()},
@@ -248,6 +297,8 @@ def disable_activity_transmission(db: Session) -> None:
     row = db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id == 1).with_for_update())
     if row:
         row.transmission_enabled = False
+        row.workstation_transmission_enabled = False
+        row.perimeter_transmission_enabled = False
 
 
 def claim_next_activity_message(session_factory) -> int | None:
@@ -256,8 +307,9 @@ def claim_next_activity_message(session_factory) -> int | None:
     now = datetime.now(timezone.utc)
     with session_factory() as db:
         control = db.get(OracleActivitySettings, 1)
-        if (not control or not control.enabled or not control.transmission_enabled
-                or not control.mapping_revision):
+        # Domain flags gate individual claims. A global planner activation
+        # must never arm delivery for either domain.
+        if not control or not control.enabled or not control.mapping_revision:
             return None
         stmt = select(OracleActivityMessage).where(
             OracleActivityMessage.delivery_status.in_(["PENDING", "RETRY"]),
@@ -268,10 +320,17 @@ def claim_next_activity_message(session_factory) -> int | None:
                 settings.oracle_activity_factory_perimeter_enabled and control.perimeter_transmission_enabled
             ):
                 continue
+            if message.domain == "WORKSTATION" and not (
+                control.transmission_enabled and control.workstation_transmission_enabled
+                and settings.oracle_activity_transmission_enabled
+            ):
+                continue
             stream_active = db.scalar(select(OracleActivityState.id).where(
                 OracleActivityState.factory_code == message.factory_code,
                 OracleActivityState.badge == message.badge,
                 OracleActivityState.active_contract == "DERIVED",
+                (OracleActivityState.company_active.is_(True) if message.domain == "COMPANY" else OracleActivityState.workstation_active.is_(True)),
+                (OracleActivityState.company_blocked_reason.is_(None) if message.domain == "COMPANY" else OracleActivityState.workstation_blocked_reason.is_(None)),
             ))
             if not stream_active:
                 continue
@@ -304,15 +363,19 @@ def deliver_activity_message(message_id: int, client: OracleClient, session_fact
             OracleActivityState.badge == message.badge,
         )) if message is not None else None
         if (not message or message.delivery_status != "SENDING" or not control or not control.enabled
-                or not control.transmission_enabled
-                or not stream or stream.active_contract != "DERIVED"):
+                or not stream or stream.active_contract != "DERIVED"
+                or not (stream.company_active if message.domain == "COMPANY" else stream.workstation_active)
+                or (stream.company_blocked_reason if message.domain == "COMPANY" else stream.workstation_blocked_reason)):
             if message and message.delivery_status == "SENDING":
                 message.delivery_status = "UNKNOWN"
                 message.next_attempt_at = None
             db.commit()
             return
-        if message.domain == "COMPANY" and not (
-            settings.oracle_activity_factory_perimeter_enabled and control.perimeter_transmission_enabled
+        if message.domain == "COMPANY" and not (settings.oracle_activity_factory_perimeter_enabled and control.perimeter_transmission_enabled):
+            message.delivery_status = "PENDING"; message.attempt_count -= 1; message.next_attempt_at = None; db.commit(); return
+        if message.domain == "WORKSTATION" and not (
+            control.transmission_enabled and control.workstation_transmission_enabled
+            and settings.oracle_activity_transmission_enabled
         ):
             message.delivery_status = "PENDING"
             message.attempt_count -= 1
@@ -404,7 +467,7 @@ def recover_stale_activity_messages(session_factory, stale_seconds: int = 300) -
     # Keep the independent route completely inert in the normal legacy setup.
     # In particular, worker startup must not open an outbox transaction unless
     # the derived planner is explicitly configured for this installation.
-    if not settings.oracle_activity_enabled or not settings.oracle_activity_transmission_enabled:
+    if not settings.oracle_activity_enabled:
         return 0
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(stale_seconds, 1))
     with session_factory() as db:

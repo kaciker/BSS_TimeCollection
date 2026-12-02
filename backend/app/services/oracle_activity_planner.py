@@ -100,6 +100,7 @@ class PlannedEvent:
     attributes: tuple[tuple[str, str], ...]
     source_id: str
     supplier_event: str
+    domain: str = "WORKSTATION"
 
     def payload(self) -> dict:
         instant = self.at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -156,7 +157,7 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
     events: list[PlannedEvent] = []
     company, activity, cell = state.inside_company, state.activity, state.inside_cell
 
-    def emit(direction: str, current: Activity | None = None):
+    def emit(direction: str, current: Activity | None = None, domain: str = "WORKSTATION"):
         if current is None:
             if contract.company_payroll_type is None:
                 raise ContractError("Factory perimeter transmission is disabled")
@@ -169,18 +170,19 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
             _request_number(fact, ordinal), fact.source_id, ordinal, fact.factory, fact.badge,
             fact.at, direction, payroll, attrs, contract.source_id,
             contract.in_event if direction == "IN" else contract.out_event,
+            domain,
         ))
 
-    def close_activity():
+    def close_activity(domain: str = "WORKSTATION"):
         nonlocal activity
         if activity is not None:
-            emit("OUT", activity)
+            emit("OUT", activity, domain)
             activity = None
 
     if fact.boundary == Boundary.COMPANY_IN:
         if company:
             raise ContractError("Company IN without preceding company OUT")
-        emit("IN")
+        emit("IN", domain="COMPANY")
         company = True
     elif fact.boundary == Boundary.CELL_IN:
         if cell or fact.next_activity is None:
@@ -200,7 +202,7 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
     elif fact.boundary == Boundary.COMPANY_OUT:
         if not company:
             raise ContractError("Company OUT without preceding company IN")
-        emit("OUT")
+        emit("OUT", domain="COMPANY")
         company = False
     else:
         raise ContractError("Unsupported source boundary")

@@ -1,6 +1,7 @@
 """Factory presence and cascade regression tests."""
 from sqlalchemy import select
 from app.models.perimeter import FactoryPerimeterEvent
+from app.models.oracle_activity import OracleActivityState
 from app.models.time_event import TimeEvent
 from test_configuration import configured_terminal, activate_created_terminal
 from test_monitoring import monitor
@@ -43,6 +44,34 @@ def test_perimeter_can_remain_enabled_without_automatic_cell_closure(monitor):
     assert scan(client).json()["flow"] == "FACTORY_EXIT_RECORDED"
     events = db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()
     assert [event.state_effect for event in events] == ["ENTER"]
+    movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
+    assert movement.auto_cell_exit_event_id is None
+
+
+def test_model_b_factory_exit_keeps_auto_close_as_reconciliation_exception(monitor):
+    client, db = monitor
+    cell, gate = setup_factory(client)
+    activate_created_terminal(client, gate)
+    assert scan(client).json()["flow"] == "FACTORY_ENTRY_RECORDED"
+    activate_created_terminal(client, cell)
+    assert scan(client).json()["flow"] == "ENTRY_RECORDED"
+    event = db.scalars(select(TimeEvent)).one()
+    badge = event.person_id or event.reporter_id
+    db.add(OracleActivityState(
+        factory_code="ARGANDA", badge=badge, state_json={
+            "factory": "ARGANDA", "badge": badge, "inside_company": False,
+            "inside_cell": True,
+            "activity": {"payroll_type": "Workshop Entry ES", "work_area": "439", "machine": "4391", "cell": "54T"},
+            "last_at": event.event_datetime.isoformat(), "company_last_at": None,
+        }, cutover_after=event.event_datetime, next_sequence=1, next_source_sequence=1,
+        active_contract="DERIVED", workstation_active=True, company_active=False,
+    ))
+    db.commit()
+    assert client.put("/api/v1/admin/perimeter/terminals/GATE/role", json={"factory_code": "ARGANDA", "role": "PERIMETER_EXIT"}).status_code == 200
+    gate_exit = client.post("/api/v1/admin/terminals/GATE/provision").json()
+    activate_created_terminal(client, gate_exit)
+    assert scan(client).json()["flow"] == "FACTORY_EXIT_RECORDED"
+    assert [row.state_effect for row in db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()] == ["ENTER"]
     movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
     assert movement.auto_cell_exit_event_id is None
 

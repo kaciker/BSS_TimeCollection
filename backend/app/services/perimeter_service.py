@@ -188,6 +188,23 @@ def create_auto_cell_exit_for_factory_exit(
     if last_cell is None or last_cell.state_effect != "ENTER":
         return None
 
+    # Model B treats the physical factory boundary and Workstation activity
+    # as independent domains. Resolve through the linked last cell event too,
+    # since a reader badge need not equal the canonical Model B badge.
+    from app.models.oracle_activity import OracleActivityState
+    stream_badges = {badge}
+    if identity is not None:
+        stream_badges.add(identity.person_id)
+    if last_cell.person_id:
+        stream_badges.add(last_cell.person_id)
+    derived_stream = db.scalar(select(OracleActivityState.id).where(
+        OracleActivityState.factory_code == factory_code,
+        OracleActivityState.badge.in_(stream_badges),
+        OracleActivityState.active_contract == "DERIVED",
+    ).limit(1))
+    if derived_stream:
+        return None
+
     cell_time = last_cell.event_datetime
     if cell_time.tzinfo is None:
         cell_time = cell_time.replace(tzinfo=ZoneInfo(settings.event_timezone))

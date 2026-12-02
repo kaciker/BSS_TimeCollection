@@ -2,7 +2,7 @@ from fastapi import FastAPI
 
 from app.core.admin_auth import provider as admin_auth_provider, router as admin_auth_router
 from app.core.admin_security import install_admin_authentication
-from app.routers import action_lifecycle, admin, database_admin, health, monitoring, terminal, policies, structure, perimeter
+from app.routers import action_lifecycle, admin, database_admin, health, monitoring, terminal, policies, structure, perimeter, oracle_activity_admin
 
 
 app = FastAPI(
@@ -24,6 +24,7 @@ app.include_router(policies.router)
 app.include_router(perimeter.router)
 app.include_router(database_admin.router)
 app.include_router(monitoring.router)
+app.include_router(oracle_activity_admin.router)
 
 
 @app.get("/api/v1/meta")

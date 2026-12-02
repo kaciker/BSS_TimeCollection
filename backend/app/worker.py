@@ -10,6 +10,7 @@ from app.db.session import SessionLocal
 from app.domain.enums import DeliveryStatus
 from app.integrations.oracle.client import OracleClient
 from app.models.time_event import TimeEvent
+from app.models.oracle_activity import OracleActivityLegacyDisposition
 from app.models.worker_runtime_metrics import WorkerRuntimeMetrics
 from app.services.oracle_delivery import deliver_event
 from app.services.oracle_readiness import is_oracle_ready
@@ -102,6 +103,10 @@ def claim_next_event() -> str | None:
         statement = (
             select(TimeEvent)
             .where(TimeEvent.delivery_contract == "LEGACY")
+            .where(~TimeEvent.id.in_(select(OracleActivityLegacyDisposition.event_id).where(
+                (OracleActivityLegacyDisposition.resolution.is_(None))
+                | (OracleActivityLegacyDisposition.resolution != "RELEASE_TO_LEGACY_QUEUE")
+            )))
             .where(TimeEvent.delivery_status.in_([DeliveryStatus.PENDING.value, DeliveryStatus.RETRY.value]))
             .where(or_(TimeEvent.next_attempt_at.is_(None), TimeEvent.next_attempt_at <= now))
             .order_by(TimeEvent.created_at)
