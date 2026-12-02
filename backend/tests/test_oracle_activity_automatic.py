@@ -47,13 +47,13 @@ def automatic(monitor, monkeypatch):
     branch = Subworkshop(code="S", description="Sub", workshop=workshop, oracle_machine_code="M")
     line = ProjectLine(code="L", description="Line", subworkshop=branch, oracle_cell_code="C")
     terminal = Terminal(code="POC", name="Pilot", factory_code="ARGANDA", external_device_id="POC", project_line=line)
-    other = Terminal(code="OTHER-CLOCK", name="Not pilot", factory_code="ARGANDA", external_device_id="OTHER-CLOCK", project_line=line)
+    other = Terminal(code="OTHER-CLOCK", name="Not mapped", factory_code="ARGANDA", external_device_id="OTHER-CLOCK")
     perimeter = Terminal(code="GATE", name="Gate", factory_code="ARGANDA",
                          external_device_id="GATE", terminal_role="PERIMETER_BOTH")
     actions = [Action(code=code, label=code, supplier_device_event=code,
         state_effect=effect, oracle_activity_mode=mode, oracle_payroll_time_type=payroll)
         for code, effect, mode, payroll in (
-        ("START_WORK", "ENTER", "ENTER", "Workshop Entry ES"),
+        ("START_WORK", "ENTER", None, "Workshop Entry ES"),
         ("BOCADILLO", "EXIT", "TRANSITION", "Break ES"),
         ("END_WORK", "EXIT", "END", None),
         ("UNMAPPED", "EXIT", None, None))]
@@ -228,3 +228,27 @@ def test_worker_actually_sends_frozen_request_for_new_employee(automatic):
     assert all(m.delivery_status == "SENT" and m.oracle_request_id == "REQ"
                for m in messages(db, "WORKSTATION"))
     assert [a.http_status for a in db.scalars(select(OracleActivityAttempt)).all()] == [201, 201, 201]
+
+
+def test_new_terminal_mapping_takes_effect_without_environment_or_employee_changes(automatic):
+    _, db, terminal, other, _, (start, pause, stop, _) = automatic
+    # Deliberately retain the old environment list. It must not be a gate.
+    assert settings.oracle_activity_automatic_terminals == "POC"
+    first = punch(db, other, start, 1, "NEW-TERMINAL-BADGE")
+    assert first.delivery_status == "LOCAL_ONLY"
+    assert not messages(db, "WORKSTATION")
+    other.project_line = terminal.project_line
+    db.commit()
+    second = punch(db, other, start, 2, "NEW-TERMINAL-BADGE")
+    assert second.delivery_contract == "DERIVED"
+    rows = messages(db, "WORKSTATION")
+    assert len(rows) == 1 and rows[0].physical_event_id == second.id
+    assert rows[0].payload["timeEvents"][0]["reporterId"] == "NEW-TERMINAL-BADGE"
+    assert not db.scalars(select(OracleActivityEligibility)).all()
+
+
+def test_unmapped_terminal_end_cannot_close_a_mapped_terminal_activity(automatic):
+    _, db, terminal, other, _, (start, pause, stop, _) = automatic
+    punch(db, terminal, start, 1)
+    assert punch(db, other, stop, 2).delivery_status == "LOCAL_ONLY"
+    assert [row.direction for row in messages(db, "WORKSTATION")] == ["IN"]

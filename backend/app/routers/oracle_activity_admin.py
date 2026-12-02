@@ -338,8 +338,14 @@ def transmission(payload:TransmissionUpdate,actor:str=Depends(admin_actor),db:Se
         else:
             if not settings.oracle_activity_transmission_enabled: raise HTTPException(409,"Workstation transmission process gate is disabled")
             if automatic:
-                if not settings.oracle_activity_automatic_terminals.strip():
-                    raise HTTPException(409, "Configure automatic workstation terminal scope")
+                from app.models.terminal import Terminal
+                from app.services.oracle_activity_outbox import automatic_terminal
+                candidates = db.scalars(select(Terminal).where(
+                    Terminal.factory_code == settings.oracle_activity_automatic_factory.strip(),
+                    Terminal.terminal_role == "CELL", Terminal.active.is_(True),
+                    Terminal.deleted_at.is_(None))).all()
+                if not any(automatic_terminal(db, terminal) for terminal in candidates):
+                    raise HTTPException(409, "No active cell terminal has a valid Oracle structure mapping")
             elif not db.scalar(select(OracleActivityState.id).where(OracleActivityState.workstation_active.is_(True)).limit(1)):
                 raise HTTPException(409,"No Workstation domain is activated")
             row.transmission_enabled=True

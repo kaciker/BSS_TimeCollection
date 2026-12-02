@@ -144,7 +144,7 @@ def _create_event(
     from app.services.oracle_activity_outbox import automatic_factory, automatic_terminal
     factory = terminal.factory_code or "DEFAULT"
     automatic = automatic_factory(factory)
-    scoped = automatic_terminal(factory, terminal.code)
+    scoped = automatic_terminal(db, terminal)
     activity_stream = None
     if person_id and not automatic:
         activity_stream = db.scalar(sql_select(OracleActivityState).where(
@@ -229,7 +229,7 @@ def _create_event(
     db.add(event)
     if automatic and not scoped:
         event.delivery_status = "LOCAL_ONLY"
-        event.oracle_mapping_error = "Terminal outside configured Oracle scope"
+        event.oracle_mapping_error = "Terminal has no active, valid Oracle structure mapping"
     elif delivery_contract == "DERIVED":
         # The physical event and derived requests share this DB transaction.
         # Planning errors never roll back or alter the local T&A punch.
@@ -241,7 +241,8 @@ def _create_event(
             activity = None
             admin_config = db.get(OracleActivityAdminConfig, 1)
             action_mapping = (
-                {"mode": action.oracle_activity_mode, "payroll_time_type": action.oracle_payroll_time_type}
+                {"mode": "ENTER" if action.state_effect == StateEffect.ENTER.value else action.oracle_activity_mode,
+                 "payroll_time_type": action.oracle_payroll_time_type}
                 if automatic else
                 (admin_config.mapping_json or {}).get("workstation_actions", {}).get(action.code) if admin_config else None
             )

@@ -13,7 +13,11 @@ worker**, with a new common timezone-aware cutoff at rollout:
 - `ORACLE_ACTIVITY_ENABLED=true`
 - `ORACLE_ACTIVITY_TRANSMISSION_ENABLED=true`
 - `ORACLE_ACTIVITY_AUTOMATIC_FACTORY=ARGANDA`
-- `ORACLE_ACTIVITY_AUTOMATIC_TERMINALS=T0007,T0008,T0010,T0014` (pilot; use `*` for all configured cell terminals only when approved).
+- Workstation scope is determined dynamically from active cell terminals with
+  valid existing Oracle WORK_AREA/MACHINE/CELL mappings in the selected factory.
+  The old `ORACLE_ACTIVITY_AUTOMATIC_TERMINALS` variable is ignored; do not
+  add or maintain a second terminal list. Confirm the mapped terminals are
+  exactly the approved scope before enabling transmission.
 - `ORACLE_ACTIVITY_AUTOMATIC_CUTOVER=<actual rollout UTC ISO-8601 timestamp>`
 - Company Time: `ORACLE_ACTIVITY_AUTOMATIC_COMPANY=true` and
   `ORACLE_ACTIVITY_FACTORY_PERIMETER_ENABLED=true` only when **factory-wide**
@@ -21,7 +25,8 @@ worker**, with a new common timezone-aware cutoff at rollout:
   future pilot-cell attendance at the earlier factory entry without an employee list.
   Default false does not submit company movements for the selected factory.
 
-Use the existing Oracle action editor and catalogue; START_WORK is ENTER,
+Use the existing Oracle action editor and catalogue; ENTER is inferred from
+the configured action state effect (START_WORK requires no activity-mode field),
 NO_PRODUCTIVO/BOCADILLO/COMIDA are TRANSITION, END_WORK is END. Do not invent
 classifications for other reasons. Company Time ES must exist and be active.
 Keep ARGANDA automatic cell closure off. Existing globally enabled DB controls
@@ -35,8 +40,10 @@ reconciliation or per-worker scripts are needed in this mode.
 
 - Local physical capture remains available. The resolved canonical SECURITY_DB
   identity is used as BADGE; no local worker master is introduced.
-- New in-scope events use the derived route only. Other terminal events within
-  this selected factory stay local. The legacy sender will not claim any events
+- New punches at Oracle-mapped terminals use the derived route only. Unmapped
+  terminal events within this selected factory stay local. Adding a valid Oracle
+  structure mapping takes effect for subsequent punches without a restart or
+  employee enrollment. The legacy sender will not claim any events
   from the selected factory, including older pending captures. No history is
   deleted or replayed. Keep the existing legacy no-match UUID sentinel during
   rollout; leave other factories' settings unchanged.

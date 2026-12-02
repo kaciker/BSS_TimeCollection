@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Explicit installation scope, never an employee roster. Empty is the
     # existing manual/legacy mode. Company scope is separately factory-wide.
     oracle_activity_automatic_factory: str = ""
+    # Deprecated compatibility input. Scope comes from the live terminal mapping.
     oracle_activity_automatic_terminals: str = ""
     oracle_activity_automatic_company: bool = False
     oracle_activity_automatic_cutover: str = ""
