@@ -12,7 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.oracle_activity import OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings, OracleActivitySource, OracleActivityState
+from app.models.oracle_activity import OracleActivityAdminConfig, OracleActivityEligibility, OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings, OracleActivitySource, OracleActivityState
 from app.services.oracle_activity_outbox import (
     activate_stream, claim_next_activity_message, plan_source_fact,
     recover_stale_activity_messages,
@@ -49,9 +49,13 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
     try:
         migrate(test_url)
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_oracle_domain_holds"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0031_model_b_admin_workflow"
         with Session(engine) as db:
-            activate_stream(db, "F1", "B1", effective_after=at, mapping_revision="pg-test-r1", reconciled=True)
+            db.add(OracleActivityAdminConfig(id=1, mapping_revision="pg-test-r1", mapping_json={"company_payroll_type":"Company Time ES","workstation_actions":{}}, company_time_reviewed=True, review_reference="synthetic fixture", updated_at=at, updated_by="test"))
+            db.add(OracleActivityEligibility(factory_code="F1", badge="B1", eligible=True, review_reference="synthetic fixture", updated_at=at, updated_by="test"))
+            db.flush()
+            activate_stream(db, "F1", "B1", effective_after=at, mapping_revision="pg-test-r1", reconciled=True,
+                            workstation=True, company=True)
             db.commit()
         barrier = Barrier(8)
         def submit(_):
@@ -103,6 +107,7 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
                 cutover_after=at,
             )
             db.get(OracleActivitySettings, 1).transmission_enabled = True
+            db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
             db.commit()
         monkeypatch.setattr(settings, "oracle_activity_transmission_enabled", True)
         barrier = Barrier(8)

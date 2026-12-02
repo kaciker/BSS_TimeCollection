@@ -11,11 +11,12 @@ from app.models.perimeter import FactoryPerimeterSettings, FactoryPerimeterEvent
 from app.models.factory import Factory, InstallationSettings
 from app.models.oracle_catalogue import OracleWorkArea, OracleMachine, OracleCell, OraclePayrollTimeType
 from app.models.oracle_mapping_recovery import OracleMappingRecoveryAudit
-from app.models.oracle_activity import OracleActivitySource, OracleActivityMessage, OracleActivityAttempt, OracleActivityState, OracleActivitySettings
+from app.models.oracle_activity import OracleActivitySource, OracleActivityMessage, OracleActivityAttempt, OracleActivityState, OracleActivitySettings, OracleActivityAdminConfig, OracleActivityEligibility, OracleActivityLegacyDisposition, OracleActivityAudit
 
 __all__ = [
     "Action",
     "OracleActivitySource", "OracleActivityMessage", "OracleActivityAttempt", "OracleActivityState", "OracleActivitySettings",
+    "OracleActivityAdminConfig", "OracleActivityEligibility", "OracleActivityLegacyDisposition", "OracleActivityAudit",
     "PersonBadgeAssignment",
     "Terminal",
     "terminal_actions",

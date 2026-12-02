@@ -97,6 +97,8 @@ class OracleActivityState(Base):
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     workstation_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     company_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workstation_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    company_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     __table_args__ = (
         UniqueConstraint("factory_code", "badge", name="uq_oracle_activity_state_stream"),
         CheckConstraint("active_contract IN ('LEGACY','DERIVED')", name="ck_oracle_activity_contract"),
@@ -108,6 +110,7 @@ class OracleActivitySettings(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     transmission_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    workstation_transmission_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     perimeter_transmission_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     mapping_revision: Mapped[str | None] = mapped_column(String(80), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -115,3 +118,53 @@ class OracleActivitySettings(Base):
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_oracle_activity_settings_singleton"),
     )
+
+
+class OracleActivityAdminConfig(Base):
+    __tablename__ = "oracle_activity_admin_config"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mapping_revision: Mapped[str] = mapped_column(String(80), nullable=False)
+    mapping_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    company_time_reviewed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    review_reference: Mapped[str] = mapped_column(String(200), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    __table_args__ = (CheckConstraint("id = 1", name="ck_oracle_activity_admin_config_singleton"),)
+
+
+class OracleActivityEligibility(Base):
+    __tablename__ = "oracle_activity_eligibility"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    factory_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    badge: Mapped[str] = mapped_column(String(80), nullable=False)
+    eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    review_reference: Mapped[str] = mapped_column(String(200), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    __table_args__ = (UniqueConstraint("factory_code", "badge", name="uq_oracle_activity_eligibility"),)
+
+
+class OracleActivityLegacyDisposition(Base):
+    __tablename__ = "oracle_activity_legacy_dispositions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(ForeignKey("time_events.id", ondelete="RESTRICT"), unique=True, nullable=False)
+    disposition: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    review_reference: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), nullable=False)
+    resolution: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    resolution_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    resolution_reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    __table_args__ = (CheckConstraint("disposition IN ('EXCLUDED_TEST','QUARANTINED_HISTORICAL','RECONCILIATION_HOLD')", name="ck_oracle_legacy_disposition"),)
+
+
+class OracleActivityAudit(Base):
+    __tablename__ = "oracle_activity_admin_audit"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor: Mapped[str] = mapped_column(String(160), nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    detail: Mapped[dict] = mapped_column(JSON, nullable=False)

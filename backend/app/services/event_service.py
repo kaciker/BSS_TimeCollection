@@ -138,7 +138,8 @@ def _create_event(
         oracle_reporter_id = snapshot.person_id
         oracle_reporter_id_type = "BADGE"
 
-    from app.models.oracle_activity import OracleActivitySettings, OracleActivityState
+    from app.models.oracle_activity import OracleActivityAdminConfig, OracleActivityEligibility, OracleActivitySettings, OracleActivityState
+    from app.models.oracle_catalogue import OracleCell, OracleMachine, OraclePayrollTimeType, OracleWorkArea
     from sqlalchemy import select as sql_select
     activity_stream = None
     if person_id:
@@ -150,6 +151,7 @@ def _create_event(
     delivery_contract = "DERIVED" if (
         activity_stream is not None and activity_stream.active_contract == "DERIVED"
         and activity_control is not None and activity_control.enabled
+        and activity_stream.workstation_active
     ) else "LEGACY"
     event = TimeEvent(
         workshop_code=workshop.code if workshop else None,
@@ -226,32 +228,57 @@ def _create_event(
         # Planning errors never roll back or alter the local T&A punch.
         db.flush()
         try:
-            from app.models.oracle_activity import OracleActivitySettings
             from app.services.oracle_activity_planner import Activity, Boundary, Contract, ContractError, Fact
             from app.services.oracle_activity_outbox import plan_source_fact
             payroll = event.oracle_payroll_time_type
             activity = None
+            admin_config = db.get(OracleActivityAdminConfig, 1)
+            action_mapping = (admin_config.mapping_json or {}).get("workstation_actions", {}).get(action.code) if admin_config else None
+            if not action_mapping:
+                raise ContractError("Action is not included in the reviewed Model B mapping")
+            if db.scalar(sql_select(OracleActivityEligibility.id).where(
+                OracleActivityEligibility.factory_code == (terminal.factory_code or "DEFAULT"),
+                OracleActivityEligibility.badge == person_id,
+                OracleActivityEligibility.eligible.is_(True))) is None:
+                raise ContractError("Employee is not on the reviewed eligibility list")
+            mode = action_mapping.get("mode")
+            payroll = action_mapping.get("payroll_time_type") or payroll
+            if action_mapping.get("payroll_time_type"):
+                payroll_record = db.get(OraclePayrollTimeType, action_mapping["payroll_time_type"])
+                if not payroll_record or not payroll_record.active:
+                    raise ContractError("Reviewed action PayrollTimeType is no longer active")
+            if mode in {"ENTER", "TRANSITION"}:
+                mapped_values = (event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
+                if not all(mapped_values):
+                    raise ContractError("Activity structure mapping is incomplete")
+                work_area = db.get(OracleWorkArea, event.oracle_work_area_code)
+                machine = db.get(OracleMachine, event.oracle_machine_code)
+                cell = db.get(OracleCell, event.oracle_cell_code)
+                if (not work_area or not work_area.active or not machine or not machine.active
+                        or not cell or not cell.active or machine.work_area_code != work_area.code
+                        or cell.machine_code != machine.code):
+                    raise ContractError("Activity Oracle structure mapping is inactive or inconsistent")
             if action.state_effect == StateEffect.ENTER.value:
                 if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                     raise ContractError("ENTER activity mapping is incomplete")
                 activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
                 boundary = Boundary.CELL_IN
             else:
-                if action.oracle_activity_mode not in {"TRANSITION", "END"}:
+                if mode not in {"TRANSITION", "END"}:
                     raise ContractError("EXIT action requires an explicit Oracle activity classification")
-                boundary = Boundary.CELL_TRANSITION if action.oracle_activity_mode == "TRANSITION" else Boundary.CELL_OUT
-                if action.oracle_activity_mode == "TRANSITION":
+                boundary = Boundary.CELL_TRANSITION if mode == "TRANSITION" else Boundary.CELL_OUT
+                if mode == "TRANSITION":
                     if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                         raise ContractError("Transition activity mapping is incomplete")
                     activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
-            control = db.get(OracleActivitySettings, 1)
-            revision = control.mapping_revision if control and control.mapping_revision else "unconfigured"
+            revision = admin_config.mapping_revision
             plan_source_fact(
                 db,
                 Fact(event.id, terminal.factory_code or "DEFAULT", person_id, event.event_datetime, boundary, activity),
                 Contract(None, ()), mapping_revision=revision,
                 source_payload={"physical_event_id": event.id, "action_code": action.code,
-                                "action_classification": action.oracle_activity_mode,
+                                "action_classification": mode,
+                                "reviewed_payroll_time_type": payroll,
                                 "event_at": event.event_datetime.isoformat()},
                 cutover_after=activity_stream.cutover_after, physical_event_id=event.id,
             )

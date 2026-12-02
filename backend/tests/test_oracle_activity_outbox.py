@@ -12,7 +12,7 @@ from app import worker
 from app.db.base import Base
 from app.integrations.oracle.client import DeliveryResult
 from app.models.oracle_activity import (
-    OracleActivityAttempt, OracleActivityMessage, OracleActivitySettings, OracleActivityState,
+    OracleActivityAdminConfig, OracleActivityAttempt, OracleActivityAudit, OracleActivityEligibility, OracleActivityMessage, OracleActivitySettings, OracleActivityState,
     OracleActivitySource,
 )
 from app.services.oracle_activity_outbox import (
@@ -21,6 +21,7 @@ from app.services.oracle_activity_outbox import (
     worker_activity_cycle,
 )
 from app.services.oracle_activity_planner import Activity, Boundary, Contract, ContractError, Fact
+from types import SimpleNamespace
 from app.core.config import settings
 
 
@@ -29,6 +30,10 @@ def outbox_db(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as db:
+        db.add(OracleActivityAdminConfig(id=1, mapping_revision="test-r1", mapping_json={"company_payroll_type":"Company Time ES","workstation_actions":{}}, company_time_reviewed=True, review_reference="test", updated_at=AT, updated_by="test"))
+        db.add(OracleActivityEligibility(factory_code="F1", badge="B1", eligible=True, review_reference="test", updated_at=AT, updated_by="test"))
+        db.commit()
     monkeypatch.setattr(worker, "SessionLocal", factory)
     monkeypatch.setattr(settings, "oracle_activity_enabled", True)
     monkeypatch.setattr(settings, "oracle_activity_transmission_enabled", False)
@@ -44,7 +49,8 @@ CONTRACT = Contract(None, ())
 
 def activate(db, factory="F1", badge="B1"):
     stream = activate_stream(db, factory, badge, effective_after=AT,
-                             mapping_revision="test-r1", reconciled=True)
+                             mapping_revision="test-r1", reconciled=True,
+                             workstation=True, company=True)
     db.commit()
     return stream
 
@@ -84,6 +90,7 @@ def test_company_send_rechecks_gate_after_claim(outbox_db, monkeypatch):
         activate(db)
         control = db.get(OracleActivitySettings, 1)
         control.transmission_enabled = True
+        control.workstation_transmission_enabled = True
         control.perimeter_transmission_enabled = True
         plan_source_fact(db, Fact("in", "F1", "B1", AT + timedelta(minutes=1), Boundary.COMPANY_IN, source_type="SECURITY_DB"), company, mapping_revision="test-r1", source_payload={}, cutover_after=AT)
         db.commit()
@@ -99,6 +106,74 @@ def test_company_send_rechecks_gate_after_claim(outbox_db, monkeypatch):
     with factory() as db:
         message = db.get(OracleActivityMessage, message_id)
         assert message.delivery_status == "PENDING" and message.attempt_count == 0
+
+
+def test_company_out_preserves_workstation_activity_across_sender_domains(outbox_db, monkeypatch):
+    _, factory = outbox_db
+    monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+    monkeypatch.setattr(settings, "oracle_activity_transmission_enabled", False)
+    company = Contract("Company Time ES", ())
+    with factory() as db:
+        activate(db)
+        plan_source_fact(db, Fact("company-in", "F1", "B1", AT + timedelta(minutes=1),
+            Boundary.COMPANY_IN, source_type="SECURITY_DB"), company,
+            mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        add(db, AT + timedelta(minutes=2), "cell-in", Boundary.CELL_IN, WORK)
+        plan_source_fact(db, Fact("company-out", "F1", "B1", AT + timedelta(minutes=3),
+            Boundary.COMPANY_OUT, source_type="SECURITY_DB"), company,
+            mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        control = db.get(OracleActivitySettings, 1)
+        control.perimeter_transmission_enabled = True
+        control.workstation_transmission_enabled = False
+        control.transmission_enabled = False
+        company_messages = db.scalars(select(OracleActivityMessage).where(
+            OracleActivityMessage.domain == "COMPANY").order_by(OracleActivityMessage.sequence)).all()
+        workstation_messages = db.scalars(select(OracleActivityMessage).where(
+            OracleActivityMessage.domain == "WORKSTATION").order_by(OracleActivityMessage.sequence)).all()
+        assert [row.direction for row in company_messages] == ["IN", "OUT"]
+        assert [row.direction for row in workstation_messages] == ["IN"]
+        assert db.scalar(select(OracleActivityState)).state_json["inside_cell"] is True
+        # Simulate delivery of Company IN so the Company OUT becomes claimable.
+        company_messages[0].delivery_status = "SENT"
+        db.commit()
+
+    claimed = claim_next_activity_message(factory)
+    assert claimed == company_messages[1].id
+    with factory() as db:
+        assert db.get(OracleActivityMessage, claimed).domain == "COMPANY"
+        db.get(OracleActivityMessage, claimed).delivery_status = "SENT"
+        db.commit()
+    # Company delivery completes independently; no cross-domain Workstation
+    # OUT is created or needed to advance its sender domain.
+    assert claim_next_activity_message(factory) is None
+    with factory() as db:
+        assert db.get(OracleActivityMessage, workstation_messages[0].id).delivery_status == "PENDING"
+
+
+def test_factory_exit_without_company_domain_requires_workstation_reconciliation(outbox_db, monkeypatch):
+    _, factory = outbox_db
+    monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+    with factory() as db:
+        activate(db)
+        db.scalar(select(OracleActivityState)).company_active = False
+        add(db, AT + timedelta(minutes=1), "cell-in", Boundary.CELL_IN, WORK)
+        stream = db.scalar(select(OracleActivityState))
+        assert stream.state_json["inside_cell"] is True
+        plan = SimpleNamespace(
+            person_id="B1", factory_code="F1", direction="EXIT",
+            effective_event_datetime=AT + timedelta(minutes=2), event_datetime=AT + timedelta(minutes=2),
+            auto_cell_exit_event_id=None, source_system="SECURITY_DB", id=50,
+        )
+        from app.services.oracle_activity_outbox import plan_perimeter_fact
+        plan_perimeter_fact(db, plan)
+        assert stream.workstation_blocked_reason is not None
+        rows = db.scalars(select(OracleActivityMessage).order_by(OracleActivityMessage.sequence)).all()
+        assert [row.domain for row in rows] == ["WORKSTATION"]
+        assert [row.direction for row in rows] == ["IN"]
+        assert stream.state_json["inside_cell"] is True
+        assert stream.state_json["activity"] == {"payroll_type": WORK.payroll_type, "work_area": WORK.work_area, "machine": WORK.machine, "cell": WORK.cell}
+        audit = db.scalar(select(OracleActivityAudit).where(OracleActivityAudit.action == "WORKSTATION_RECONCILIATION_REQUIRED"))
+        assert audit is not None and audit.detail["perimeter_event_id"] == 50
 
 
 def test_reconciliation_holds_are_domain_independent(outbox_db, monkeypatch):
@@ -206,6 +281,7 @@ def test_worker_is_default_off_and_blocks_later_messages_until_predecessor_sent(
     assert claim_next_activity_message(factory) is None
     with factory() as db:
         db.get(OracleActivitySettings, 1).transmission_enabled = True
+        db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
         db.commit()
     monkeypatch.setattr(worker.settings, "oracle_activity_enabled", True)
     monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
@@ -226,6 +302,7 @@ def test_sequential_claims_are_mutually_exclusive_per_stream(outbox_db, monkeypa
         add(db, AT + timedelta(minutes=2), "p2", Boundary.CELL_OUT, BREAK)
         db.commit()
         db.get(OracleActivitySettings, 1).transmission_enabled = True
+        db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
         db.commit()
     monkeypatch.setattr(worker.settings, "oracle_activity_enabled", True)
     monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
@@ -242,6 +319,7 @@ def test_partial_outbox_failure_does_not_advance_to_later_message(outbox_db, mon
         add(db, AT + timedelta(minutes=2), "p2", Boundary.CELL_OUT, BREAK)
         db.commit()
         db.get(OracleActivitySettings, 1).transmission_enabled = True
+        db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
         db.commit()
     monkeypatch.setattr(worker.settings, "oracle_activity_enabled", True)
     monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
@@ -266,6 +344,7 @@ def test_worker_exception_after_claim_sets_unknown_and_preserves_attempt_count(o
         add(db, AT + timedelta(minutes=1), "p1", Boundary.CELL_IN, WORK)
         db.commit()
         db.get(OracleActivitySettings, 1).transmission_enabled = True
+        db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
         db.commit()
     monkeypatch.setattr(worker.settings, "oracle_activity_enabled", True)
     monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
@@ -305,6 +384,7 @@ def test_mocked_transport_records_individual_request_response_and_ids(
     monkeypatch.setattr(worker.settings, "oracle_activity_transmission_enabled", True)
     with factory() as db:
         db.get(OracleActivitySettings, 1).transmission_enabled = True
+        db.get(OracleActivitySettings, 1).workstation_transmission_enabled = True
         db.commit()
     delivery = DeliveryResult(
         result=result, retryable=retryable, ambiguous=ambiguous,
