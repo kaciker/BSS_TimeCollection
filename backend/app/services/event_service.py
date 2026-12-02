@@ -257,7 +257,7 @@ def _create_event(
             )
         except ContractError as exc:
             if activity_stream is not None:
-                activity_stream.blocked_reason = f"WORKSTATION: {exc}"[:255]
+                activity_stream.workstation_blocked_reason = str(exc)[:255]
             event.oracle_mapping_error = (event.oracle_mapping_error or "")
     if commit:
         db.commit()

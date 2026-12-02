@@ -31,10 +31,11 @@ def _state(value: dict) -> State:
     activity = raw.get("activity")
     if activity:
         raw["activity"] = Activity(**activity)
-    if raw.get("last_at"):
-        raw["last_at"] = datetime.fromisoformat(raw["last_at"])
-        if raw["last_at"].tzinfo is None:
-            raw["last_at"] = raw["last_at"].replace(tzinfo=timezone.utc)
+    for key in ("last_at", "company_last_at"):
+        if raw.get(key):
+            raw[key] = datetime.fromisoformat(raw[key])
+            if raw[key].tzinfo is None:
+                raw[key] = raw[key].replace(tzinfo=timezone.utc)
     return State(**raw)
 
 
@@ -85,11 +86,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     if stream.active_contract != "DERIVED" or control is None or not control.enabled:
         raise ContractError("Stream is not explicitly cut over to the derived contract")
     is_company = fact.boundary.name.startswith("COMPANY_")
-    if stream.blocked_reason and (
-        (is_company and stream.blocked_reason.startswith("COMPANY:"))
-        or (not is_company and stream.blocked_reason.startswith("WORKSTATION:"))
-        or not (stream.blocked_reason.startswith("COMPANY:") or stream.blocked_reason.startswith("WORKSTATION:"))
-    ):
+    if stream.company_blocked_reason if is_company else stream.workstation_blocked_reason:
         raise ContractError("Stream is blocked for reconciliation")
     persisted_cutover = stream.cutover_after
     if persisted_cutover is not None and persisted_cutover.tzinfo is None:
@@ -178,6 +175,8 @@ def activate_stream(db: Session, factory: str, badge: str, *, effective_after: d
         stream.state_json = _state_json(State(factory, badge))
         stream.last_at = effective_after
         stream.blocked_reason = None
+        stream.company_blocked_reason = None
+        stream.workstation_blocked_reason = None
     if settings_row is None:
         settings_row = OracleActivitySettings(id=1, enabled=False, transmission_enabled=False,
                                              perimeter_transmission_enabled=False)
@@ -242,7 +241,7 @@ def plan_perimeter_fact(db: Session, perimeter_event) -> None:
             physical_perimeter_event_id=perimeter_event.id,
         )
     except ContractError as exc:
-        stream.blocked_reason = f"COMPANY: {exc}"[:255]
+        stream.company_blocked_reason = str(exc)[:255]
 
 
 def disable_activity_transmission(db: Session) -> None:
@@ -310,6 +309,14 @@ def deliver_activity_message(message_id: int, client: OracleClient, session_fact
             if message and message.delivery_status == "SENDING":
                 message.delivery_status = "UNKNOWN"
                 message.next_attempt_at = None
+            db.commit()
+            return
+        if message.domain == "COMPANY" and not (
+            settings.oracle_activity_factory_perimeter_enabled and control.perimeter_transmission_enabled
+        ):
+            message.delivery_status = "PENDING"
+            message.attempt_count -= 1
+            message.next_attempt_at = None
             db.commit()
             return
         started = datetime.now(timezone.utc)

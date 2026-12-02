@@ -446,6 +446,15 @@ def mirror_external_event(
     except ValueError:
         return False
 
+    # `reporter_id` is a SECURITY_DB reader/card representation.  Resolve it
+    # before persisting or planning; Company Time must use only the canonical
+    # employee Badge ID, never the raw RFID/card number.
+    try:
+        identity = resolve_person_identity(badge)
+    except PersonIdentityError as exc:
+        logger.warning("SECURITY_DB movement identity unresolved category=%s", exc.category)
+        identity = None
+
     event_id = _snapshot_event_uuid(config.factory_code, item)
     if db.get(FactoryPerimeterEvent, event_id) is not None:
         return False
@@ -515,6 +524,9 @@ def mirror_external_event(
             id=event_id,
             factory_code=config.factory_code,
             reporter_id=badge,
+            source_person_id=identity.source_person_id if identity else None,
+            person_id=identity.person_id if identity else None,
+            credential_id=identity.credential_id if identity else None,
             terminal_id=terminal.id,
             direction=direction,
             event_datetime=event_time,

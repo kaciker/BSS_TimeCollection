@@ -95,6 +95,8 @@ class OracleActivityState(Base):
     next_source_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     active_contract: Mapped[str] = mapped_column(String(16), nullable=False, default="LEGACY")
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workstation_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    company_blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     __table_args__ = (
         UniqueConstraint("factory_code", "badge", name="uq_oracle_activity_state_stream"),
         CheckConstraint("active_contract IN ('LEGACY','DERIVED')", name="ck_oracle_activity_contract"),

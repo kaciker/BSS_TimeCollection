@@ -57,6 +57,64 @@ def add(db, at, source, boundary, activity=None, badge="B1"):
     )
 
 
+def test_company_state_survives_transaction_and_restart(outbox_db, monkeypatch):
+    _, factory = outbox_db
+    monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+    company = Contract("Company Time ES", ())
+    with factory() as db:
+        activate(db)
+        db.commit()
+    with factory() as db:
+        plan_source_fact(db, Fact("in", "F1", "B1", AT + timedelta(minutes=1), Boundary.COMPANY_IN, source_type="SECURITY_DB"), company, mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        db.commit()
+    # A new Session simulates a worker/API restart and must deserialize the
+    # persisted timezone-aware company clock before accepting its matching OUT.
+    with factory() as db:
+        plan_source_fact(db, Fact("out", "F1", "B1", AT + timedelta(minutes=2), Boundary.COMPANY_OUT, source_type="SECURITY_DB"), company, mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        db.commit()
+        rows = db.scalars(select(OracleActivityMessage).where(OracleActivityMessage.domain == "COMPANY").order_by(OracleActivityMessage.sequence)).all()
+        assert [row.direction for row in rows] == ["IN", "OUT"]
+
+
+def test_company_send_rechecks_gate_after_claim(outbox_db, monkeypatch):
+    _, factory = outbox_db
+    monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+    company = Contract("Company Time ES", ())
+    with factory() as db:
+        activate(db)
+        control = db.get(OracleActivitySettings, 1)
+        control.transmission_enabled = True
+        control.perimeter_transmission_enabled = True
+        plan_source_fact(db, Fact("in", "F1", "B1", AT + timedelta(minutes=1), Boundary.COMPANY_IN, source_type="SECURITY_DB"), company, mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        db.commit()
+    message_id = claim_next_activity_message(factory)
+    assert message_id is not None
+    with factory() as db:
+        db.get(OracleActivitySettings, 1).perimeter_transmission_enabled = False
+        db.commit()
+    class Client:
+        endpoint = "https://example.invalid"
+        def send_payload(self, payload): raise AssertionError("must not send")
+    deliver_activity_message(message_id, Client(), factory)
+    with factory() as db:
+        message = db.get(OracleActivityMessage, message_id)
+        assert message.delivery_status == "PENDING" and message.attempt_count == 0
+
+
+def test_reconciliation_holds_are_domain_independent(outbox_db, monkeypatch):
+    _, factory = outbox_db
+    monkeypatch.setattr(settings, "oracle_activity_factory_perimeter_enabled", True)
+    with factory() as db:
+        activate(db)
+        stream = db.scalar(select(OracleActivityState))
+        stream.workstation_blocked_reason = "open workstation requires operator review"
+        db.commit()
+    with factory() as db:
+        plan_source_fact(db, Fact("company-in", "F1", "B1", AT + timedelta(minutes=1), Boundary.COMPANY_IN, source_type="SECURITY_DB"), Contract("Company Time ES", ()), mapping_revision="test-r1", source_payload={}, cutover_after=AT)
+        with pytest.raises(ContractError, match="blocked"):
+            add(db, AT + timedelta(minutes=2), "work", Boundary.CELL_IN, WORK)
+
+
 def test_cutover_default_off_and_does_not_replay_historical_facts(outbox_db):
     _, factory = outbox_db
     with factory() as db:
