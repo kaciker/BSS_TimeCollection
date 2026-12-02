@@ -2,7 +2,7 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0030_independent_oracle_domain_reconciliation"
+revision = "0030_oracle_domain_holds"
 down_revision = "0029_model_b_company_time"
 branch_labels = None
 depends_on = None

@@ -49,7 +49,7 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
     try:
         migrate(test_url)
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_independent_oracle_domain_reconciliation"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0030_oracle_domain_holds"
         with Session(engine) as db:
             activate_stream(db, "F1", "B1", effective_after=at, mapping_revision="pg-test-r1", reconciled=True)
             db.commit()
