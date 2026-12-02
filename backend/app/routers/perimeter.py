@@ -27,6 +27,7 @@ class FactoryConfigUpdate(BaseModel):
     dedup_enabled: bool = True
     dedup_seconds: int = Field(default=5, ge=0, le=300)
     auto_exit_action_code: str | None = None
+    auto_cell_exit_enabled: bool = True
     source_clock_correction_enabled: bool = False
     source_clock_offset_minutes: int = Field(default=0, ge=-720, le=720)
 
@@ -96,6 +97,7 @@ def get_config(factory_code: str, db: Session = Depends(get_db)):
     return {"factory_code": factory_code, "enabled": c.enabled, "badge_source": c.badge_source,
             "dedup_enabled": c.dedup_enabled, "dedup_seconds": c.dedup_seconds,
             "auto_exit_action_code": c.auto_exit_action_code,
+            "auto_cell_exit_enabled": c.auto_cell_exit_enabled,
             "source_clock_correction_enabled": c.source_clock_correction_enabled,
             "source_clock_offset_minutes": c.source_clock_offset_minutes}
 
@@ -103,7 +105,7 @@ def get_config(factory_code: str, db: Session = Depends(get_db)):
 @router.put("/{factory_code}")
 def set_config(factory_code: str, payload: FactoryConfigUpdate, db: Session = Depends(get_db)):
     _require_active_factory(db, factory_code)
-    if payload.enabled and not payload.auto_exit_action_code:
+    if payload.enabled and payload.auto_cell_exit_enabled and not payload.auto_exit_action_code:
         raise HTTPException(422, 'Configure the automatic cell EXIT action before enabling perimeter control')
     if payload.auto_exit_action_code:
         action = db.scalar(select(Action).where(Action.code == payload.auto_exit_action_code, Action.active.is_(True), Action.state_effect == 'EXIT', Action.requires_subaction.is_(False)))

@@ -15,6 +15,10 @@ class FactoryPerimeterSettings(Base):
     dedup_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     dedup_seconds: Mapped[int] = mapped_column(Integer, default=5)
     auto_exit_action_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Factory presence and automatic workstation closure are deliberately
+    # independent.  Keep the historical default so existing installations do
+    # not change behaviour merely by upgrading.
+    auto_cell_exit_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     source_clock_correction_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     source_clock_offset_minutes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     external_last_log_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

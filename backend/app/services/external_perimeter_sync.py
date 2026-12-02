@@ -511,8 +511,7 @@ def mirror_external_event(
             if auto_event is not None:
                 db.flush()
 
-    db.add(
-        FactoryPerimeterEvent(
+    perimeter_event = FactoryPerimeterEvent(
             id=event_id,
             factory_code=config.factory_code,
             reporter_id=badge,
@@ -531,7 +530,10 @@ def mirror_external_event(
             source_unique_key=item.get("unique_key"),
             auto_cell_exit_event_id=auto_event.id if auto_event else None,
         )
-    )
+    db.add(perimeter_event)
+    db.flush()
+    from app.services.oracle_activity_outbox import plan_perimeter_fact
+    plan_perimeter_fact(db, perimeter_event)
     return True
 
 

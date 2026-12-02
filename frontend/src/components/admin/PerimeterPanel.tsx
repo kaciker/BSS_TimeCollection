@@ -7,6 +7,7 @@ import { dateLabel } from "../monitoringTypes";
 type Config = {
   factory_code: string; enabled: boolean; badge_source: "OPEN" | "EXTERNAL";
   dedup_enabled: boolean; dedup_seconds: number; auto_exit_action_code: string | null;
+  auto_cell_exit_enabled: boolean;
   source_clock_correction_enabled: boolean; source_clock_offset_minutes: number;
 };
 type Presence = { factory_code: string; inside: string[]; recent_events: Array<{id: string; badge: string; direction: string; at: string; auto_cell_exit_event_id: string | null}> };
@@ -66,7 +67,7 @@ export function PerimeterPanel({ terminals, actions, onTerminalsChanged }: {term
     if (!config) return;
     setBusy(true); setError(""); setNotice("");
     try {
-      if (config.enabled && !exitActions.some(a => a.code === config.auto_exit_action_code)) { setError(tr("selectEligibleExitError")); return; }
+      if (config.enabled && config.auto_cell_exit_enabled && !exitActions.some(a => a.code === config.auto_exit_action_code)) { setError(tr("selectEligibleExitError")); return; }
       await api.put(`/api/v1/admin/perimeter/${encodeURIComponent(factory)}`, config);
       await load(); setError(""); setNotice(tr("perimeterSaved"));
     } catch (e) { setError((e as Error).message); }
@@ -122,6 +123,7 @@ export function PerimeterPanel({ terminals, actions, onTerminalsChanged }: {term
       {config && <>
         <div className="perimeter-switches">
           <label className="switch-control"><input type="checkbox" checked={config.enabled} disabled={busy} onChange={e => setConfig({...config, enabled:e.target.checked})} /><span className="switch-track" aria-hidden="true" />{tr("requireFactoryEntry")}</label>
+          <label className="switch-control"><input type="checkbox" checked={config.auto_cell_exit_enabled} disabled={busy} onChange={e => setConfig({...config, auto_cell_exit_enabled:e.target.checked})} /><span className="switch-track" aria-hidden="true" />{tr("autoCellExitEnabled")}</label>
           <label className="switch-control"><input type="checkbox" checked={config.dedup_enabled} disabled={busy} onChange={e => setConfig({...config, dedup_enabled:e.target.checked})} /><span className="switch-track" aria-hidden="true" />{tr("ignoreRepeatedScans")}</label>
         </div>
         {config.badge_source === "EXTERNAL" && <section className="form-section">
@@ -135,7 +137,7 @@ export function PerimeterPanel({ terminals, actions, onTerminalsChanged }: {term
         </section>}
         <div className="form-grid">
           <label>{tr("scanCooldown")}<input type="number" min="0" max="300" value={config.dedup_seconds} onChange={e => setConfig({...config, dedup_seconds:Number(e.target.value)})} /></label>
-          <label>{tr("autoExitAction")}<select aria-label={tr("autoExitAction")} value={config.auto_exit_action_code ?? ""} onChange={e => { setConfig({...config, auto_exit_action_code:e.target.value || null}); setNotice(""); setError(""); }}><option value="">{tr("selectExistingExit")}</option>{config.auto_exit_action_code && !exitActions.some(action => action.code === config.auto_exit_action_code) && <option value={config.auto_exit_action_code} disabled>{config.auto_exit_action_code} ({tr("unavailable")})</option>}{exitActions.map(action => <option key={action.code} value={action.code}>{action.label} · {action.code}{action.show_on_terminal === false ? ` (${tr("hidden")})` : ""}</option>)}</select>{exitActions.length === 0 && <small>{tr("noEligibleExit")}</small>}{config.auto_exit_action_code && !exitActions.some(action => action.code === config.auto_exit_action_code) && <small>{tr("savedActionUnavailable")}</small>}</label>
+          <label>{tr("autoExitAction")}<select disabled={!config.auto_cell_exit_enabled} aria-label={tr("autoExitAction")} value={config.auto_exit_action_code ?? ""} onChange={e => { setConfig({...config, auto_exit_action_code:e.target.value || null}); setNotice(""); setError(""); }}><option value="">{tr("selectExistingExit")}</option>{config.auto_exit_action_code && !exitActions.some(action => action.code === config.auto_exit_action_code) && <option value={config.auto_exit_action_code} disabled>{config.auto_exit_action_code} ({tr("unavailable")})</option>}{exitActions.map(action => <option key={action.code} value={action.code}>{action.label} · {action.code}{action.show_on_terminal === false ? ` (${tr("hidden")})` : ""}</option>)}</select>{exitActions.length === 0 && <small>{tr("noEligibleExit")}</small>}{config.auto_cell_exit_enabled && config.auto_exit_action_code && !exitActions.some(action => action.code === config.auto_exit_action_code) && <small>{tr("savedActionUnavailable")}</small>}</label>
         </div>
         <div className="form-actions"><button className="primary" disabled={busy || !factory} onClick={() => void save()}>{tr("saveFactorySettings")}</button></div>
       </>}

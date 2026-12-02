@@ -109,10 +109,12 @@ def test_return_to_different_cell_closes_old_context():
     assert state.activity == other
 
 
-def test_factory_perimeter_boundaries_are_rejected():
-    for boundary in (Boundary.COMPANY_IN, Boundary.COMPANY_OUT):
-        with pytest.raises(ContractError, match="perimeter transmission is disabled"):
-            plan_transition(State("TEST", "00123"), fact(1, boundary), CONTRACT)
+def test_company_boundaries_are_independent_and_have_only_payroll_type():
+    state, entered = plan_transition(State("TEST", "00123"), fact(1, Boundary.COMPANY_IN), CONTRACT)
+    state, exited = plan_transition(state, fact(2, Boundary.COMPANY_OUT), CONTRACT)
+    assert [(event.direction, event.payroll_type, event.attributes) for event in entered + exited] == [
+        ("IN", "TEST company presence", ()), ("OUT", "TEST company presence", ()),
+    ]
 
 
 def test_cell_exit_without_open_activity_is_rejected():
@@ -126,9 +128,9 @@ def test_late_fact_is_rejected():
         plan_transition(state, fact(1, Boundary.CELL_OUT, BREAK), CONTRACT)
 
 
-def test_company_perimeter_contract_has_no_implicit_mapping():
+def test_company_perimeter_contract_requires_explicit_mapping():
     contract = Contract(None, ())
-    with pytest.raises(ContractError, match="perimeter transmission is disabled"):
+    with pytest.raises(ContractError, match="Factory perimeter"):
         plan_transition(State("TEST", "00123"), fact(1, Boundary.COMPANY_IN), contract)
     with pytest.raises(ContractError):
         Contract("", ())
@@ -185,19 +187,40 @@ def test_production_fixture_cell_interval_pairing_preserves_recorded_boundaries(
         assert employee["existing_delivery"]["cell_events"] == len(facts)
 
 
-def test_fixture_acceptance_excludes_local_only_perimeter_messages():
+def test_model_b_complete_shift_produces_sixteen_requests():
+    company = Contract("Company Time ES", ())
+    work = Activity("Workshop Entry ES", "439", "4391", "54T")
+    nonproductive = Activity("Non-productive time ES", "439", "4391", "54T")
+    pause = Activity("Break ES", "439", "4391", "54T")
+    local = [
+        ("2026-12-02T06:21:00+00:00", Boundary.COMPANY_IN, None),
+        ("2026-12-02T06:42:21+00:00", Boundary.CELL_IN, work),
+        ("2026-12-02T08:20:57+00:00", Boundary.CELL_TRANSITION, nonproductive),
+        ("2026-12-02T08:30:20+00:00", Boundary.CELL_TRANSITION, work),
+        ("2026-12-02T09:29:01+00:00", Boundary.CELL_TRANSITION, nonproductive),
+        ("2026-12-02T09:29:14+00:00", Boundary.CELL_TRANSITION, work),
+        ("2026-12-02T10:13:49+00:00", Boundary.CELL_TRANSITION, pause),
+        ("2026-12-02T10:30:13+00:00", Boundary.CELL_TRANSITION, work),
+        ("2026-12-02T16:15:00+00:00", Boundary.CELL_OUT, None),
+        ("2026-12-02T16:21:00+00:00", Boundary.COMPANY_OUT, None),
+    ]
+    state, events = State("ARGANDA", "2946"), []
+    for number, (at, boundary, next_activity) in enumerate(local):
+        state, planned = plan_transition(state, Fact(str(number), "ARGANDA", "2946", datetime.fromisoformat(at), boundary, next_activity), company)
+        events.extend(planned)
+    assert len(events) == 16
+    assert [(event.direction, event.payroll_type) for event in events[:2]] == [("IN", "Company Time ES"), ("IN", "Workshop Entry ES")]
+    assert events[-1].direction == "OUT" and events[-1].payroll_type == "Company Time ES"
+    assert all(not event.attributes for event in (events[0], events[-1]))
+
+
+def test_fixture_acceptance_keeps_company_and_workstation_independent():
     fixture = json.loads(
         (Path(__file__).parent / "fixtures/oracle_activity/production_20261127_selected.json").read_text()
     )
     assert fixture["employees"][0]["existing_delivery"]["cell_events"] == 8
-    # Company perimeter movements and automatic cell exits remain local-only;
-    # their capture must not enter the derived Oracle outbox.
-    with pytest.raises(ContractError, match="perimeter transmission is disabled"):
-        plan_transition(
-            State("ARGANDA", "TEST-BADGE"),
-            Fact("local-gate", "ARGANDA", "TEST-BADGE", START, Boundary.COMPANY_IN, source_type="SECURITY_DB"),
-            CONTRACT,
-        )
+    _, company = plan_transition(State("ARGANDA", "TEST-BADGE"), Fact("local-gate", "ARGANDA", "TEST-BADGE", START, Boundary.COMPANY_IN, source_type="SECURITY_DB"), CONTRACT)
+    assert company[0].attributes == ()
 
 
 def test_production_fixture_marks_perimeter_chatter_for_quarantine():

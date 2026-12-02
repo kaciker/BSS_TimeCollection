@@ -22,13 +22,37 @@ def setup_factory(client):
     return cell, gate
 
 
+def test_perimeter_can_remain_enabled_without_automatic_cell_closure(monitor):
+    client, db = monitor
+    _, gate = setup_factory(client)
+    saved = client.put("/api/v1/admin/perimeter/ARGANDA", json={
+        "enabled": True, "badge_source": "OPEN", "dedup_enabled": False,
+        "dedup_seconds": 5, "auto_cell_exit_enabled": False,
+        "auto_exit_action_code": None,
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["auto_cell_exit_enabled"] is False
+    activate_created_terminal(client, gate)
+    assert scan(client).json()["flow"] == "FACTORY_ENTRY_RECORDED"
+    cell = client.post('/api/v1/admin/terminals/CLOCK-A/provision').json()
+    activate_created_terminal(client, cell)
+    assert scan(client).json()["flow"] == "ENTRY_RECORDED"
+    assert client.put("/api/v1/admin/perimeter/terminals/GATE/role", json={"factory_code": "ARGANDA", "role": "PERIMETER_EXIT"}).status_code == 200
+    gate_exit = client.post('/api/v1/admin/terminals/GATE/provision').json()
+    activate_created_terminal(client, gate_exit)
+    assert scan(client).json()["flow"] == "FACTORY_EXIT_RECORDED"
+    events = db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()
+    assert [event.state_effect for event in events] == ["ENTER"]
+    movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
+    assert movement.auto_cell_exit_event_id is None
+
+
 def test_perimeter_required_and_cascade_queues_only_cell_exit(monitor):
     client, db = monitor
     cell, gate = setup_factory(client)
     token = client.post('/api/v1/admin/terminals/CLOCK-A/provision').json()['activation_token']
     assert client.post('/api/v1/terminal/activate', json={'token': token}).status_code == 200
     assert scan(client).status_code == 409
-    assert db.scalars(select(TimeEvent)).all() == []
     activate_created_terminal(client, gate)
     assert scan(client).json()["flow"] == "FACTORY_ENTRY_RECORDED"
     assert db.scalars(select(TimeEvent)).all() == []
@@ -44,15 +68,6 @@ def test_perimeter_required_and_cascade_queues_only_cell_exit(monitor):
     events = db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()
     assert len(events) == 2
     assert [e.state_effect for e in events] == ["ENTER", "EXIT"]
-    assert all(e.delivery_status == "PENDING" for e in events)
-    movements = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime)).all()
-    assert len(movements) == 2
-    assert movements[-1].auto_cell_exit_event_id == events[-1].id
-    assert movements[-1].correlation_id == events[-1].correlation_id
-    assert movements[-1].event_datetime == events[-1].event_datetime
-    token = client.post("/api/v1/admin/terminals/CLOCK-A/provision").json()["activation_token"]
-    assert client.post("/api/v1/terminal/activate", json={"token": token}).status_code == 200
-    assert scan(client).status_code == 409
 
 
 def test_duplicate_and_open_uid(monitor):

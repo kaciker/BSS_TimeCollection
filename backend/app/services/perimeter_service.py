@@ -140,6 +140,10 @@ def create_auto_cell_exit_for_factory_exit(
     strict: bool = True,
 ) -> TimeEvent | None:
     """Close the active cell using stable person identity when it is resolvable."""
+    if not config.auto_cell_exit_enabled:
+        # The physical perimeter movement is still recorded by the caller.
+        # Do not manufacture a cell event or an Oracle workstation boundary.
+        return None
     from app.services.event_service import _create_event
     from app.services.person_identity import (
         PersonIdentityError,
@@ -249,6 +253,14 @@ def perimeter_scan(db: Session, terminal: Terminal, badge: str, method) -> dict:
     else:
         direction = "EXIT" if inside else "ENTER"
 
+    # Model B keeps an unresolved workstation activity visible, but a factory
+    # exit must remain possible when the factory has explicitly disabled the
+    # automatic cell closure that previously cleared it.
+    if direction == "EXIT" and not config.auto_cell_exit_enabled:
+        from app.services.state_service import derive_worker_state
+        if derive_worker_state(db, badge, terminal.factory_code) == WorkerState.INSIDE:
+            direction = "EXIT"
+
     if is_duplicate(db, config, terminal, badge, now) and not (role == "PERIMETER_EXIT" and inside):
         return {
             "flow": "DUPLICATE_IGNORED",
@@ -275,8 +287,7 @@ def perimeter_scan(db: Session, terminal: Terminal, badge: str, method) -> dict:
         if auto_event is not None:
             db.flush()
 
-    db.add(
-        FactoryPerimeterEvent(
+    perimeter_event = FactoryPerimeterEvent(
             id=str(uuid4()),
             factory_code=terminal.factory_code,
             reporter_id=badge,
@@ -286,7 +297,12 @@ def perimeter_scan(db: Session, terminal: Terminal, badge: str, method) -> dict:
             correlation_id=correlation_id,
             auto_cell_exit_event_id=auto_event.id if auto_event else None,
         )
-    )
+    db.add(perimeter_event)
+    db.flush()
+    # Local terminal capture normally has no canonical external identity, so
+    # this is a no-op unless identity was authoritatively resolved.
+    from app.services.oracle_activity_outbox import plan_perimeter_fact
+    plan_perimeter_fact(db, perimeter_event)
     remember_read(db, terminal, badge, now)
     db.commit()
     return {
