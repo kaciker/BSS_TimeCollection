@@ -35,9 +35,13 @@ def automatic(monitor, monkeypatch):
         monkeypatch.setattr(settings, key, value)
     db.add_all([OracleWorkArea(code="WA", description="Area"),
         OracleMachine(code="M", description="Machine", work_area_code="WA"),
-        OracleCell(code="C", description="Cell", machine_code="M"),
-        *[OraclePayrollTimeType(code=code) for code in
-          ("Workshop Entry ES", "Break ES", "Company Time ES")]])
+        OracleCell(code="C", description="Cell", machine_code="M")])
+    for code in ("Workshop Entry ES", "Break ES", "Company Time ES"):
+        existing = db.get(OraclePayrollTimeType, code)
+        if existing is None:
+            db.add(OraclePayrollTimeType(code=code))
+        else:
+            existing.active = True
     db.flush()
     workshop = Workshop(code="W", description="Workshop", oracle_work_area_code="WA")
     branch = Subworkshop(code="S", description="Sub", workshop=workshop, oracle_machine_code="M")
@@ -174,3 +178,53 @@ def test_actual_attempts_visible_in_common_log_and_perimeter_detail(automatic):
     assert client.get("/api/v1/admin/monitoring/attempts?terminal_code=GATE").json()["total"] == 1
     detail = client.get("/api/v1/admin/monitoring/events/perimeter:" + company.id).json()
     assert detail["derived_messages"][0]["attempts"][0]["http_status"] == 201
+    assert detail["event"]["delivery_status"] == "SENT"
+    assert client.get("/api/v1/admin/monitoring/events?reporter_id=NEW-500&delivery_status=SENT").json()["total"] == 2
+
+
+def test_new_security_db_worker_is_captured_by_real_scan_path(automatic, monkeypatch):
+    from app.models.perimeter import FactoryPerimeterSettings
+    from app.services import event_service
+    from app.models.person_badge_assignment import PersonBadgeAssignment
+    from datetime import datetime
+    _, db, terminal, _, _, (start, pause, stop, _) = automatic
+    terminal.actions = [start, pause, stop]
+    db.add(FactoryPerimeterSettings(factory_code="ARGANDA", enabled=False,
+                                    badge_source="EXTERNAL", dedup_enabled=False))
+    db.commit()
+    monkeypatch.setattr(settings, "oracle_activity_automatic_cutover",
+                        (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat())
+    identity = PersonIdentity("security-pk", "000501", "card-pk", "card-number", "123456789")
+    monkeypatch.setattr(event_service, "resolve_person_identity", lambda reader: identity)
+    assert not db.scalars(select(PersonBadgeAssignment)).all()
+    result = event_service.scan(db, terminal.code, identity.reader_id, IdentificationMethod.RFID)
+    assert result.flow == "ENTRY_RECORDED"
+    row = messages(db, "WORKSTATION")[0]
+    assert row.payload["timeEvents"][0]["reporterId"] == "000501"
+    assert not db.scalars(select(OracleActivityEligibility)).all()
+
+
+def test_worker_actually_sends_frozen_request_for_new_employee(automatic):
+    from sqlalchemy.orm import Session
+    _, db, terminal, _, _, (start, pause, stop, _) = automatic
+    punch(db, terminal, start, 1)
+    punch(db, terminal, pause, 2)
+    engine = db.get_bind()
+    db.commit()
+    sent = []
+    class MockOracle:
+        endpoint = "https://oracle.invalid/events"
+        def send_payload(self, payload):
+            sent.append(payload)
+            return DeliveryResult(result="SENT", retryable=False, ambiguous=False,
+                status_code=201, duration_ms=1, request_payload=payload,
+                response_payload={"accepted": True}, error_message=None,
+                oracle_request_id="REQ", oracle_event_id="EVENT")
+    for _ in range(3):
+        assert worker_activity_cycle(MockOracle(), lambda: Session(engine, autoflush=False))
+    assert not worker_activity_cycle(MockOracle(), lambda: Session(engine, autoflush=False))
+    db.expire_all()
+    assert [m.payload for m in messages(db, "WORKSTATION")] == sent
+    assert all(m.delivery_status == "SENT" and m.oracle_request_id == "REQ"
+               for m in messages(db, "WORKSTATION"))
+    assert [a.http_status for a in db.scalars(select(OracleActivityAttempt)).all()] == [201, 201, 201]

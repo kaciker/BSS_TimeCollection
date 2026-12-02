@@ -89,7 +89,11 @@ class TransmissionUpdate(BaseModel):
 def status(actor: str = Depends(admin_actor), db: Session = Depends(get_db)):
     config, runtime = db.get(OracleActivityAdminConfig, 1), db.get(OracleActivitySettings, 1)
     counts = {name: db.scalar(select(func.count()).select_from(OracleActivityMessage).where(OracleActivityMessage.delivery_status == name)) or 0 for name in ("PENDING", "RETRY", "SENDING", "UNKNOWN", "SENT", "REJECTED")}
-    return {"mapping_revision": config.mapping_revision if config else None, "review_reference": config.review_reference if config else None,
+    return {"mapping_revision": runtime.mapping_revision if runtime and runtime.mapping_revision else (config.mapping_revision if config else None), "review_reference": config.review_reference if config else None,
+        "automatic_scope": {"factory": settings.oracle_activity_automatic_factory,
+            "terminals": settings.oracle_activity_automatic_terminals,
+            "company": settings.oracle_activity_automatic_company,
+            "cutover": settings.oracle_activity_automatic_cutover},
         "company_time_reviewed": bool(config and config.company_time_reviewed), "cutover_after": runtime.cutover_after if runtime else None,
         "streams": db.scalar(select(func.count()).select_from(OracleActivityState)) or 0,
         "sources": db.scalar(select(func.count()).select_from(OracleActivitySource)) or 0, "messages": counts,
@@ -307,14 +311,37 @@ def transmission(payload:TransmissionUpdate,actor:str=Depends(admin_actor),db:Se
     row=db.scalar(select(OracleActivitySettings).where(OracleActivitySettings.id==1).with_for_update()); config=db.get(OracleActivityAdminConfig,1)
     if payload.enabled:
         if not settings.oracle_activity_enabled: raise HTTPException(409,"Derived planning process gate is disabled")
-        if row is None or not row.enabled or config is None: raise HTTPException(409,"Reviewed mapping and active streams required")
+        automatic = bool(settings.oracle_activity_automatic_factory.strip())
+        if automatic:
+            from app.services.oracle_activity_outbox import automatic_control
+            from app.services.oracle_activity_planner import ContractError
+            try:
+                row, cutoff = automatic_control(db)
+            except ContractError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            row.enabled = True
+            if not row.mapping_revision:
+                row.mapping_revision = "MODEL-B-AUTO-V1"
+            if row.cutover_after is None:
+                row.cutover_after = cutoff
+        elif row is None or not row.enabled or config is None:
+            raise HTTPException(409,"Reviewed mapping and active streams required")
         if payload.domain == "COMPANY":
             if not settings.oracle_activity_factory_perimeter_enabled: raise HTTPException(409,"Company process gate is disabled")
-            if not(config.company_time_reviewed and db.scalar(select(OracleActivityState.id).where(OracleActivityState.company_active.is_(True)).limit(1))): raise HTTPException(409,"Reviewed Company mapping and activated Company streams required")
+            if automatic:
+                payroll = db.get(OraclePayrollTimeType, "Company Time ES")
+                if not settings.oracle_activity_automatic_company or not payroll or not payroll.active:
+                    raise HTTPException(409, "Company scope and active Company Time ES catalogue required")
+            elif not(config.company_time_reviewed and db.scalar(select(OracleActivityState.id).where(OracleActivityState.company_active.is_(True)).limit(1))):
+                raise HTTPException(409,"Reviewed Company mapping and activated Company streams required")
             row.perimeter_transmission_enabled=True
         else:
             if not settings.oracle_activity_transmission_enabled: raise HTTPException(409,"Workstation transmission process gate is disabled")
-            if not db.scalar(select(OracleActivityState.id).where(OracleActivityState.workstation_active.is_(True)).limit(1)): raise HTTPException(409,"No Workstation domain is activated")
+            if automatic:
+                if not settings.oracle_activity_automatic_terminals.strip():
+                    raise HTTPException(409, "Configure automatic workstation terminal scope")
+            elif not db.scalar(select(OracleActivityState.id).where(OracleActivityState.workstation_active.is_(True)).limit(1)):
+                raise HTTPException(409,"No Workstation domain is activated")
             row.transmission_enabled=True
             row.workstation_transmission_enabled=True
     elif row:

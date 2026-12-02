@@ -255,13 +255,11 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
-def automatic_stream(db: Session, factory: str, badge: str, at: datetime, domain: str):
-    """Create only the minimal state needed by this new source; no roster or legacy scan."""
+def automatic_control(db: Session):
+    """Initialize global configuration once, never an employee roster."""
     cutoff = _automatic_cutover()
-    if not automatic_factory(factory) or not settings.oracle_activity_enabled:
+    if not settings.oracle_activity_automatic_factory.strip() or not settings.oracle_activity_enabled:
         raise ContractError("Automatic Oracle planning is disabled")
-    if not badge or _aware(at) <= cutoff:
-        raise ContractError("Missing canonical identity or source before automatic cutover")
     control = db.get(OracleActivitySettings, 1)
     if control is None:
         # Only the first new source initializes the global configuration.
@@ -278,10 +276,21 @@ def automatic_stream(db: Session, factory: str, badge: str, at: datetime, domain
             )
             db.add(control)
             db.flush()
-    if not control.enabled or not control.mapping_revision:
-        raise ContractError("Global Oracle activity configuration is disabled or incomplete")
     if control.cutover_after is not None:
         cutoff = max(cutoff, _aware(control.cutover_after))
+    return control, cutoff
+
+
+def automatic_stream(db: Session, factory: str, badge: str, at: datetime, domain: str):
+    """Create only the minimal state needed by this new source; no roster or legacy scan."""
+    if not automatic_factory(factory) or not badge:
+        raise ContractError("Missing canonical identity or automatic factory scope")
+    # Reject pre-cutover facts even before lazy initialization of global state.
+    if _aware(at) <= _automatic_cutover():
+        raise ContractError("Source before automatic Oracle cutover")
+    control, cutoff = automatic_control(db)
+    if not control.enabled or not control.mapping_revision:
+        raise ContractError("Global Oracle activity configuration is disabled or incomplete")
     if _aware(at) <= cutoff:
         raise ContractError("Source before global Oracle cutover")
     _lock_stream(db, factory, badge)

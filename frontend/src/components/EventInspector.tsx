@@ -45,10 +45,10 @@ export function EventInspector({ detail, onClose }: { detail: EventDetail; onClo
   ];
   if (event.event_kind === "PERIMETER") return <section className="admin-card event-inspector" aria-label="Event details">
     <div className="monitor-heading"><div><div className="eyebrow">FACTORY PERIMETER</div><h2>RFID Value {event.reporter_id}</h2></div><button className="secondary" onClick={onClose}>Close details</button></div>
-    <p>Movimiento perimetral original. Las solicitudes Company Time se muestran por separado.</p>
+    <p><Status value={detail.derived_messages?.length ? event.delivery_status : "LOCAL_ONLY"} /> · Movimiento perimetral original.</p>
     <dl className="event-fields">{[["Factory",event.factory_code],["Clock",event.terminal_code],["Direction",event.state_effect],["Time",dateLabel(event.event_datetime)],["Correlation ID",event.correlation_id],["Automatic cell EXIT",event.auto_cell_exit_event_id]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value ?? "—"}</dd></div>)}</dl>
     <details><summary>Complete record stored in BSS</summary><Json value={event} /></details>
-    <DerivedMessages detail={detail} />
+    {!!detail.derived_messages?.length && <DerivedMessages detail={detail} />}
   </section>;
   return <section className="admin-card event-inspector" aria-label="Event details">
     <div className="monitor-heading"><div><div className="eyebrow">EVENT DETAILS</div><h2>Person {event.person_id ?? event.reporter_id}</h2></div><button className="secondary" onClick={onClose}>Close details</button></div>

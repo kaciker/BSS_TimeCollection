@@ -256,7 +256,11 @@ def main() -> None:
             # both code-level gates and the persisted operator control are ON.
             try:
                 from app.services.oracle_activity_outbox import worker_activity_cycle
-                worker_activity_cycle(client, SessionLocal)
+                # Drain a bounded batch before sleeping; shift changes must
+                # not incur the polling delay for every individual request.
+                for _ in range(max(1, settings.oracle_activity_batch_size)):
+                    if not worker_activity_cycle(client, SessionLocal):
+                        break
             except Exception:
                 logger.exception("Derived Oracle activity worker cycle failed")
 
