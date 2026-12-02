@@ -112,6 +112,11 @@ def claim_next_event() -> str | None:
             .order_by(TimeEvent.created_at)
             .with_only_columns(TimeEvent.id)
         )
+        # No legacy replay or fallback inside a selected automatic factory.
+        if settings.oracle_activity_automatic_factory.strip():
+            from app.models.terminal import Terminal
+            statement = statement.where(~TimeEvent.terminal_id.in_(
+                select(Terminal.id).where(Terminal.factory_code == settings.oracle_activity_automatic_factory.strip())))
         if allowlist_configured:
             statement = statement.where(TimeEvent.id.in_(allowed_event_ids))
         elif settings.oracle_delivery_created_after.strip():
@@ -251,7 +256,11 @@ def main() -> None:
             # both code-level gates and the persisted operator control are ON.
             try:
                 from app.services.oracle_activity_outbox import worker_activity_cycle
-                worker_activity_cycle(client, SessionLocal)
+                # Drain a bounded batch before sleeping; shift changes must
+                # not incur the polling delay for every individual request.
+                for _ in range(max(1, settings.oracle_activity_batch_size)):
+                    if not worker_activity_cycle(client, SessionLocal):
+                        break
             except Exception:
                 logger.exception("Derived Oracle activity worker cycle failed")
 

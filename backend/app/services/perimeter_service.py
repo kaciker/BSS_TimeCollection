@@ -140,6 +140,9 @@ def create_auto_cell_exit_for_factory_exit(
     strict: bool = True,
 ) -> TimeEvent | None:
     """Apply legacy factory-exit cell closure outside Model B's ARGANDA scope."""
+    from app.services.oracle_activity_outbox import automatic_factory
+    if automatic_factory(factory_code):
+        return None
     if not config.auto_cell_exit_enabled:
         # The physical perimeter movement is still recorded by the caller.
         # Do not manufacture a cell event or an Oracle workstation boundary.

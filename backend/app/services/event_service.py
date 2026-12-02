@@ -141,17 +141,21 @@ def _create_event(
     from app.models.oracle_activity import OracleActivityAdminConfig, OracleActivityEligibility, OracleActivitySettings, OracleActivityState
     from app.models.oracle_catalogue import OracleCell, OracleMachine, OraclePayrollTimeType, OracleWorkArea
     from sqlalchemy import select as sql_select
+    from app.services.oracle_activity_outbox import automatic_factory, automatic_terminal
+    factory = terminal.factory_code or "DEFAULT"
+    automatic = automatic_factory(factory)
+    scoped = automatic_terminal(factory, terminal.code)
     activity_stream = None
-    if person_id:
+    if person_id and not automatic:
         activity_stream = db.scalar(sql_select(OracleActivityState).where(
             OracleActivityState.factory_code == (terminal.factory_code or "DEFAULT"),
             OracleActivityState.badge == person_id,
         ))
     activity_control = db.get(OracleActivitySettings, 1)
     delivery_contract = "DERIVED" if (
-        activity_stream is not None and activity_stream.active_contract == "DERIVED"
+        automatic or (activity_stream is not None and activity_stream.active_contract == "DERIVED"
         and activity_control is not None and activity_control.enabled
-        and activity_stream.workstation_active
+        and activity_stream.workstation_active)
     ) else "LEGACY"
     event = TimeEvent(
         workshop_code=workshop.code if workshop else None,
@@ -223,20 +227,28 @@ def _create_event(
     errors = oracle_readiness_errors(event, db)
     event.oracle_mapping_error = "; ".join(errors)[:255] if errors else None
     db.add(event)
-    if delivery_contract == "DERIVED":
+    if automatic and not scoped:
+        event.delivery_status = "LOCAL_ONLY"
+        event.oracle_mapping_error = "Terminal outside configured Oracle scope"
+    elif delivery_contract == "DERIVED":
         # The physical event and derived requests share this DB transaction.
         # Planning errors never roll back or alter the local T&A punch.
         db.flush()
         try:
             from app.services.oracle_activity_planner import Activity, Boundary, Contract, ContractError, Fact
-            from app.services.oracle_activity_outbox import plan_source_fact
+            from app.services.oracle_activity_outbox import automatic_stream, plan_source_fact
             payroll = event.oracle_payroll_time_type
             activity = None
             admin_config = db.get(OracleActivityAdminConfig, 1)
-            action_mapping = (admin_config.mapping_json or {}).get("workstation_actions", {}).get(action.code) if admin_config else None
-            if not action_mapping:
-                raise ContractError("Action is not included in the reviewed Model B mapping")
-            if db.scalar(sql_select(OracleActivityEligibility.id).where(
+            action_mapping = (
+                {"mode": action.oracle_activity_mode, "payroll_time_type": action.oracle_payroll_time_type}
+                if automatic else
+                (admin_config.mapping_json or {}).get("workstation_actions", {}).get(action.code) if admin_config else None
+            )
+            if not action_mapping or not action_mapping.get("mode"):
+                raise ContractError("Action has no configured Oracle activity mapping" if automatic
+                                    else "Action is not included in the reviewed Model B mapping")
+            if not automatic and db.scalar(sql_select(OracleActivityEligibility.id).where(
                 OracleActivityEligibility.factory_code == (terminal.factory_code or "DEFAULT"),
                 OracleActivityEligibility.badge == person_id,
                 OracleActivityEligibility.eligible.is_(True))) is None:
@@ -259,6 +271,8 @@ def _create_event(
                         or cell.machine_code != machine.code):
                     raise ContractError("Activity Oracle structure mapping is inactive or inconsistent")
             if action.state_effect == StateEffect.ENTER.value:
+                if automatic and mode != "ENTER":
+                    raise ContractError("ENTER action requires an ENTER Oracle mapping")
                 if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                     raise ContractError("ENTER activity mapping is incomplete")
                 activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
@@ -271,8 +285,16 @@ def _create_event(
                     if not all((payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)):
                         raise ContractError("Transition activity mapping is incomplete")
                     activity = Activity(payroll, event.oracle_work_area_code, event.oracle_machine_code, event.oracle_cell_code)
-            revision = admin_config.mapping_revision
-            plan_source_fact(
+            if automatic:
+                if not person_id:
+                    raise ContractError("Missing canonical SECURITY_DB identity")
+                activity_stream, activity_control, cutoff = automatic_stream(
+                    db, factory, person_id, event.event_datetime, "WORKSTATION")
+                revision = activity_control.mapping_revision
+            else:
+                cutoff = activity_stream.cutover_after
+                revision = admin_config.mapping_revision
+            source, _created = plan_source_fact(
                 db,
                 Fact(event.id, terminal.factory_code or "DEFAULT", person_id, event.event_datetime, boundary, activity),
                 Contract(None, ()), mapping_revision=revision,
@@ -280,12 +302,20 @@ def _create_event(
                                 "action_classification": mode,
                                 "reviewed_payroll_time_type": payroll,
                                 "event_at": event.event_datetime.isoformat()},
-                cutover_after=activity_stream.cutover_after, physical_event_id=event.id,
+                cutover_after=cutoff, physical_event_id=event.id, automatic=automatic,
             )
+            if automatic:
+                event.oracle_mapping_error = source.block_reason
+                if source.planning_status == "NOOP":
+                    event.delivery_status = "LOCAL_ONLY"
         except ContractError as exc:
-            if activity_stream is not None:
-                activity_stream.workstation_blocked_reason = str(exc)[:255]
-            event.oracle_mapping_error = (event.oracle_mapping_error or "")
+            if automatic:
+                event.delivery_status = "LOCAL_ONLY"
+                event.oracle_mapping_error = str(exc)[:255]
+            else:
+                if activity_stream is not None:
+                    activity_stream.workstation_blocked_reason = str(exc)[:255]
+                event.oracle_mapping_error = (event.oracle_mapping_error or "")
     if commit:
         db.commit()
         db.refresh(event)

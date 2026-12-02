@@ -14,6 +14,7 @@ from app.models.time_event import TimeEvent
 from app.models.perimeter import FactoryPerimeterEvent, FactoryPerimeterSettings, FactoryPresenceProjection
 from app.models.terminal import Terminal
 from app.models.transmission_attempt import TransmissionAttempt
+from app.models.oracle_activity import OracleActivityAttempt, OracleActivityMessage
 from app.schemas.monitoring import (
     AttemptPage, AttemptRead, AttemptSummary, CardPage, CardState,
     EventDetail, EventPage, EventSnapshot,
@@ -164,6 +165,32 @@ def _perimeter_snapshot(db, event):
     )
 
 
+_ACTIVITY_STATUS_PRIORITY = {"SENT": 1, "PENDING": 2, "SENDING": 3, "RETRY": 4,
+                             "REJECTED": 5, "UNKNOWN": 6}
+
+
+def _derived_status(physical_column, physical_id, fallback):
+    rank = select(func.max(case(_ACTIVITY_STATUS_PRIORITY, value=OracleActivityMessage.delivery_status))).where(
+        physical_column == physical_id).scalar_subquery()
+    return case({value: name for name, value in _ACTIVITY_STATUS_PRIORITY.items()},
+                value=rank, else_=fallback)
+
+
+def _derived_attempts(physical_column, physical_id, fallback):
+    count = select(func.sum(OracleActivityMessage.attempt_count)).where(
+        physical_column == physical_id).scalar_subquery()
+    return func.coalesce(count, fallback)
+
+
+def _apply_derived_detail(snapshot, messages):
+    if not messages:
+        return snapshot
+    snapshot.delivery_status = max((row["delivery_status"] for row in messages),
+                                   key=_ACTIVITY_STATUS_PRIORITY.__getitem__)
+    snapshot.attempt_count = sum(row["attempt_count"] for row in messages)
+    return snapshot
+
+
 @router.get("/events", response_model=EventPage)
 def events(
     terminal_code: list[str] | None = Query(None), reporter_id: str | None = None,
@@ -177,7 +204,13 @@ def events(
     if delivery_status and delivery_status not in {s.value for s in DeliveryStatus} | {"LOCAL_ONLY"}:
         raise HTTPException(422, "Invalid delivery status")
     search_keys = _reader_keys_for_person_search(db, reporter_id) if reporter_id else set()
-    cell = select(TimeEvent.id.label("id"), TimeEvent.event_datetime.label("at"), TimeEvent.created_at.label("created"), literal("CELL").label("kind"))
+    cell_status = _derived_status(OracleActivityMessage.physical_event_id, TimeEvent.id, TimeEvent.delivery_status)
+    perimeter_status = _derived_status(OracleActivityMessage.physical_perimeter_event_id,
+                                       FactoryPerimeterEvent.id, literal("LOCAL_ONLY"))
+    cell = select(TimeEvent.id.label("id"), TimeEvent.event_datetime.label("at"),
+        TimeEvent.created_at.label("created"), literal("CELL").label("kind"),
+        cell_status.label("effective_status"),
+        _derived_attempts(OracleActivityMessage.physical_event_id, TimeEvent.id, TimeEvent.attempt_count).label("effective_attempts"))
     if reporter_id:
         cell = cell.outerjoin(Terminal, Terminal.id == TimeEvent.terminal_id).where(or_(
             TimeEvent.reporter_id.contains(reporter_id, autoescape=True),
@@ -190,7 +223,12 @@ def events(
         ))
     if terminal_code:
         cell = cell.where(TimeEvent.terminal_code.in_(terminal_code))
-    perimeter = select(FactoryPerimeterEvent.id.label("id"), func.coalesce(FactoryPerimeterEvent.effective_event_datetime, FactoryPerimeterEvent.event_datetime).label("at"), FactoryPerimeterEvent.event_datetime.label("created"), literal("PERIMETER").label("kind")).join(Terminal, Terminal.id == FactoryPerimeterEvent.terminal_id)
+    perimeter = select(FactoryPerimeterEvent.id.label("id"),
+        func.coalesce(FactoryPerimeterEvent.effective_event_datetime, FactoryPerimeterEvent.event_datetime).label("at"),
+        FactoryPerimeterEvent.event_datetime.label("created"), literal("PERIMETER").label("kind"),
+        perimeter_status.label("effective_status"),
+        _derived_attempts(OracleActivityMessage.physical_perimeter_event_id, FactoryPerimeterEvent.id, literal(0)).label("effective_attempts")
+    ).join(Terminal, Terminal.id == FactoryPerimeterEvent.terminal_id)
     if terminal_code:
         perimeter = perimeter.where(Terminal.code.in_(terminal_code))
     if reporter_id:
@@ -208,13 +246,15 @@ def events(
             cell = cell.where(TimeEvent.event_datetime >= value if operator == "ge" else TimeEvent.event_datetime <= value)
             perimeter = perimeter.where(func.coalesce(FactoryPerimeterEvent.effective_event_datetime, FactoryPerimeterEvent.event_datetime) >= value if operator == "ge" else func.coalesce(FactoryPerimeterEvent.effective_event_datetime, FactoryPerimeterEvent.event_datetime) <= value)
     if delivery_status:
-        cell = cell.where(TimeEvent.delivery_status == delivery_status)
-        if delivery_status != "LOCAL_ONLY":
-            perimeter = perimeter.where(literal(False))
+        cell = cell.where(cell_status == delivery_status)
+        perimeter = perimeter.where(perimeter_status == delivery_status)
     combined = union_all(cell, perimeter).subquery()
     total = db.scalar(select(func.count()).select_from(combined)) or 0
     rows = db.execute(select(combined).order_by(combined.c.at.desc(), combined.c.created.desc(), combined.c.id.desc()).offset(offset).limit(limit)).all()
     items = [EventSnapshot.model_validate(db.get(TimeEvent, row.id)) if row.kind == "CELL" else _perimeter_snapshot(db, db.get(FactoryPerimeterEvent, row.id)) for row in rows]
+    for item, row in zip(items, rows):
+        item.delivery_status = row.effective_status
+        item.attempt_count = row.effective_attempts
     _enrich_events(db, items)
     return EventPage(items=items, total=total)
 
@@ -406,11 +446,51 @@ def attempts(
     query = _filters(query, terminal_code, reporter_id)
     if result:
         query = query.where(TransmissionAttempt.result == result.value)
-    total = _total(db, query)
-    rows = db.execute(query.order_by(TransmissionAttempt.started_at.desc(), TransmissionAttempt.id.desc()).offset(offset).limit(limit)).all()
-    return AttemptPage(items=[AttemptSummary(
-        **AttemptRead.model_validate(attempt).model_dump(), reporter_id=badge, terminal_code=clock,
-    ) for attempt, badge, clock in rows], total=total)
+    legacy = query.with_only_columns(
+        literal("LEGACY").label("kind"), TransmissionAttempt.id.label("attempt_id"),
+        TransmissionAttempt.started_at.label("started_at"),
+        TimeEvent.reporter_id.label("badge"), TimeEvent.terminal_code.label("clock"),
+        TimeEvent.id.label("event_id"),
+    )
+    clock = func.coalesce(TimeEvent.terminal_code, Terminal.code)
+    derived = (select(literal("DERIVED").label("kind"),
+        OracleActivityAttempt.id.label("attempt_id"), OracleActivityAttempt.started_at.label("started_at"),
+        OracleActivityMessage.badge.label("badge"), clock.label("clock"),
+        case((OracleActivityMessage.physical_event_id.is_not(None), OracleActivityMessage.physical_event_id),
+             else_=literal("perimeter:") + OracleActivityMessage.physical_perimeter_event_id).label("event_id"))
+        .select_from(OracleActivityAttempt)
+        .join(OracleActivityMessage, OracleActivityMessage.id == OracleActivityAttempt.message_id)
+        .outerjoin(TimeEvent, TimeEvent.id == OracleActivityMessage.physical_event_id)
+        .outerjoin(FactoryPerimeterEvent, FactoryPerimeterEvent.id == OracleActivityMessage.physical_perimeter_event_id)
+        .outerjoin(Terminal, Terminal.id == FactoryPerimeterEvent.terminal_id)
+        .where(or_(TimeEvent.id.is_not(None), FactoryPerimeterEvent.id.is_not(None))))
+    if terminal_code:
+        derived = derived.where(clock.in_(terminal_code))
+    if reporter_id:
+        derived = derived.where(or_(OracleActivityMessage.badge.contains(reporter_id, autoescape=True),
+            TimeEvent.reporter_id.contains(reporter_id, autoescape=True),
+            TimeEvent.credential_id.contains(reporter_id, autoescape=True),
+            FactoryPerimeterEvent.reporter_id.contains(reporter_id, autoescape=True),
+            FactoryPerimeterEvent.credential_id.contains(reporter_id, autoescape=True)))
+    if result:
+        derived = derived.where(OracleActivityAttempt.result == result.value)
+    combined = union_all(legacy, derived).subquery()
+    total = db.scalar(select(func.count()).select_from(combined)) or 0
+    rows = db.execute(select(combined).order_by(combined.c.started_at.desc(),
+        combined.c.kind, combined.c.attempt_id.desc()).offset(offset).limit(limit)).mappings().all()
+    items = []
+    for row in rows:
+        if row["kind"] == "LEGACY":
+            attempt = db.get(TransmissionAttempt, row["attempt_id"])
+            data = AttemptRead.model_validate(attempt).model_dump()
+        else:
+            attempt = db.get(OracleActivityAttempt, row["attempt_id"])
+            # Separate identifier namespaces without breaking the existing UI.
+            data = {field: getattr(attempt, field) for field in AttemptRead.model_fields
+                    if field not in {"id", "event_id"}}
+            data.update(id=-attempt.id, event_id=row["event_id"])
+        items.append(AttemptSummary(**data, reporter_id=row["badge"], terminal_code=row["clock"] or "—"))
+    return AttemptPage(items=items, total=total)
 
 
 @router.get("/events/{event_id}", response_model=EventDetail)
@@ -419,7 +499,11 @@ def event_detail(event_id: str, db: Session = Depends(get_db)):
         movement = db.get(FactoryPerimeterEvent, event_id.removeprefix("perimeter:"))
         if movement is None:
             raise HTTPException(404, "Event not found")
-        return EventDetail(event=_perimeter_snapshot(db, movement), attempts=[], oracle_enabled=settings.oracle_enabled, oracle_payload_preview=None)
+        from app.services.oracle_activity_outbox import activity_monitoring_for_physical_event
+        derived = activity_monitoring_for_physical_event(db, movement.id, perimeter=True)
+        return EventDetail(event=_apply_derived_detail(_perimeter_snapshot(db, movement), derived), attempts=[],
+            oracle_enabled=settings.oracle_enabled or settings.oracle_activity_enabled,
+            oracle_payload_preview=None, derived_messages=derived)
     event = db.get(TimeEvent, event_id)
     if event is None:
         raise HTTPException(404, "Event not found")
@@ -430,7 +514,8 @@ def event_detail(event_id: str, db: Session = Depends(get_db)):
         preview = OracleClient().build_payload(event, db=db)
     except OracleMappingError:
         preview = None
-    mapping_error = "; ".join(oracle_readiness_errors(event, db))[:255] or None
+    mapping_error = (event.oracle_mapping_error if event.delivery_contract == "DERIVED"
+                     else "; ".join(oracle_readiness_errors(event, db))[:255] or None)
     # A preview is not an historical send. The actual timestamp/sourceId are
     # available only in the persisted request_payload of each attempt.
     if preview is not None:
@@ -441,10 +526,10 @@ def event_detail(event_id: str, db: Session = Depends(get_db)):
         "oracle_mapping_error": mapping_error,
     })
     return EventDetail(
-        event=snapshot,
+        event=_apply_derived_detail(snapshot, derived_messages),
         attempts=[AttemptRead.model_validate(row) for row in attempts],
-        oracle_enabled=settings.oracle_enabled,
-        oracle_payload_preview=preview,
+        oracle_enabled=settings.oracle_enabled or settings.oracle_activity_enabled,
+        oracle_payload_preview=preview if event.delivery_contract == "LEGACY" else None,
         oracle_mapping_error=mapping_error,
         derived_messages=derived_messages,
     )

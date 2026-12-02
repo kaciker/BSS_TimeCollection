@@ -5,6 +5,26 @@ function Json({ value }: { value: unknown }) {
   return <pre className="json-view">{JSON.stringify(value, null, 2)}</pre>;
 }
 
+function DerivedMessages({ detail }: { detail: EventDetail }) {
+  return <>
+    <h3>Derived Oracle messages ({detail.derived_messages?.length ?? 0})</h3>
+    <p className="muted">Each derived request is separate from the physical punch. Payloads and responses below are the exact stored bytes represented as JSON; ambiguous results require reconciliation.</p>
+    {!detail.derived_messages?.length && <p className="empty-state">No derived Oracle messages are linked to this physical punch.</p>}
+    {detail.derived_messages?.map(message => <details className="attempt-detail" key={message.id}>
+      <summary>#{message.sequence} {message.direction} · {dateLabel(message.event_at)} · {message.delivery_status} · {message.attempt_count} attempts</summary>
+      <p>requestNumber: <code>{message.request_number}</code> · Oracle request ID: {message.oracle_request_id ?? "—"} · Oracle event ID: {message.oracle_event_id ?? "—"}</p>
+      <p>Mapping revision: <code>{message.mapping_revision}</code> · SHA-256: <code>{message.payload_sha256}</code></p>
+      <h4>Frozen request payload</h4><Json value={message.payload} />
+      {message.attempts.map(attempt => <details className="attempt-detail" key={attempt.id}>
+        <summary>Attempt {attempt.attempt_number} · {dateLabel(attempt.started_at)} · {attempt.result} · HTTP {attempt.http_status ?? "—"}</summary>
+        <p>Endpoint: <code>{attempt.endpoint}</code> · Finished: {dateLabel(attempt.finished_at)} · {attempt.duration_ms} ms · retryable {String(attempt.retryable)} · ambiguous {String(attempt.ambiguous)}</p>
+        {attempt.error_message && <p className="inline-error">{attempt.error_message}</p>}
+        <h5>Recorded request</h5><Json value={attempt.request_payload} /><h5>Recorded response</h5><Json value={attempt.response_payload} />
+      </details>)}
+    </details>)}
+  </>;
+}
+
 export function EventInspector({ detail, onClose }: { detail: EventDetail; onClose: () => void }) {
   const event = detail.event;
   const fields: [string, string | number | null | undefined][] = [
@@ -25,9 +45,10 @@ export function EventInspector({ detail, onClose }: { detail: EventDetail; onClo
   ];
   if (event.event_kind === "PERIMETER") return <section className="admin-card event-inspector" aria-label="Event details">
     <div className="monitor-heading"><div><div className="eyebrow">FACTORY PERIMETER</div><h2>RFID Value {event.reporter_id}</h2></div><button className="secondary" onClick={onClose}>Close details</button></div>
-    <p><Status value="LOCAL_ONLY" /> · Movimiento perimetral; no se transmite a Oracle.</p>
+    <p><Status value={detail.derived_messages?.length ? event.delivery_status : "LOCAL_ONLY"} /> · Movimiento perimetral original.</p>
     <dl className="event-fields">{[["Factory",event.factory_code],["Clock",event.terminal_code],["Direction",event.state_effect],["Time",dateLabel(event.event_datetime)],["Correlation ID",event.correlation_id],["Automatic cell EXIT",event.auto_cell_exit_event_id]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value ?? "—"}</dd></div>)}</dl>
     <details><summary>Complete record stored in BSS</summary><Json value={event} /></details>
+    {!!detail.derived_messages?.length && <DerivedMessages detail={detail} />}
   </section>;
   return <section className="admin-card event-inspector" aria-label="Event details">
     <div className="monitor-heading"><div><div className="eyebrow">EVENT DETAILS</div><h2>Person {event.person_id ?? event.reporter_id}</h2></div><button className="secondary" onClick={onClose}>Close details</button></div>
@@ -39,7 +60,7 @@ export function EventInspector({ detail, onClose }: { detail: EventDetail; onClo
     {detail.oracle_payload_preview ? <Json value={detail.oracle_payload_preview} /> : <p className="form-notice">Oracle payload unavailable: {detail.oracle_mapping_error ?? "mapping or identity reconciliation is required"}.</p>}
     <h3>Transmission history ({detail.attempts.length})</h3>
     <p className="muted">SENT indicates HTTP acceptance; subsequent business validation is handled by Oracle.</p>
-    {!detail.attempts.length && <p className="empty-state">No transmission attempts recorded. This event has not been sent to Oracle yet.</p>}
+    {!detail.attempts.length && <p className="empty-state">No legacy transmission attempts. Model B messages are listed below.</p>}
     {detail.attempts.map(attempt => <details className="attempt-detail" key={attempt.id}>
       <summary>Attempt {attempt.attempt_number} · {dateLabel(attempt.started_at)} · {attempt.result} · HTTP {attempt.http_status ?? "—"}</summary>
       <p>Endpoint: <code>{attempt.endpoint}</code></p>
@@ -48,20 +69,6 @@ export function EventInspector({ detail, onClose }: { detail: EventDetail; onClo
       <h4>Recorded request</h4><Json value={attempt.request_payload} />
       <h4>Recorded response</h4><Json value={attempt.response_payload} />
     </details>)}
-    <h3>Derived Oracle messages ({detail.derived_messages?.length ?? 0})</h3>
-    <p className="muted">Each derived request is separate from the physical punch. Payloads and responses below are the exact stored bytes represented as JSON; ambiguous results require reconciliation.</p>
-    {!detail.derived_messages?.length && <p className="empty-state">No derived Oracle messages are linked to this physical punch.</p>}
-    {detail.derived_messages?.map(message => <details className="attempt-detail" key={message.id}>
-      <summary>#{message.sequence} {message.direction} · {dateLabel(message.event_at)} · {message.delivery_status} · {message.attempt_count} attempts</summary>
-      <p>requestNumber: <code>{message.request_number}</code> · Oracle request ID: {message.oracle_request_id ?? "—"} · Oracle event ID: {message.oracle_event_id ?? "—"}</p>
-      <p>Mapping revision: <code>{message.mapping_revision}</code> · SHA-256: <code>{message.payload_sha256}</code></p>
-      <h4>Frozen request payload</h4><Json value={message.payload} />
-      {message.attempts.map(attempt => <details className="attempt-detail" key={attempt.id}>
-        <summary>Attempt {attempt.attempt_number} · {dateLabel(attempt.started_at)} · {attempt.result} · HTTP {attempt.http_status ?? "—"}</summary>
-        <p>Endpoint: <code>{attempt.endpoint}</code> · Finished: {dateLabel(attempt.finished_at)} · {attempt.duration_ms} ms · retryable {String(attempt.retryable)} · ambiguous {String(attempt.ambiguous)}</p>
-        {attempt.error_message && <p className="inline-error">{attempt.error_message}</p>}
-        <h5>Recorded request</h5><Json value={attempt.request_payload} /><h5>Recorded response</h5><Json value={attempt.response_payload} />
-      </details>)}
-    </details>)}
+    <DerivedMessages detail={detail} />
   </section>;
 }

@@ -53,7 +53,8 @@ def _state_json(value: State) -> dict:
 def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_revision: str,
                      source_payload: dict, cutover_after: datetime | None = None,
                      physical_event_id: str | None = None,
-                     physical_perimeter_event_id: str | None = None) -> tuple[OracleActivitySource, bool]:
+                     physical_perimeter_event_id: str | None = None,
+                     automatic: bool = False) -> tuple[OracleActivitySource, bool]:
     """Atomically dedupe a new source fact, advance its stream and freeze requests.
 
     Equal timestamps are accepted only in caller-supplied deterministic source
@@ -87,7 +88,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     admin_config = db.get(OracleActivityAdminConfig, 1)
     domain_active = stream.company_active if is_company else stream.workstation_active
     if (stream.active_contract != "DERIVED" or not domain_active or control is None or not control.enabled
-            or admin_config is None or admin_config.mapping_revision != mapping_revision
+            or (not automatic and (admin_config is None or admin_config.mapping_revision != mapping_revision))
             or control.mapping_revision != mapping_revision):
         raise ContractError("Stream is not explicitly cut over to the derived contract")
     if stream.company_blocked_reason if is_company else stream.workstation_blocked_reason:
@@ -98,7 +99,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     if persisted_cutover is None or fact.at <= persisted_cutover:
         raise ContractError("Source fact is at or before the persisted cutover watermark")
     previous = _state(stream.state_json)
-    new_state, planned = plan_transition(previous, fact, contract)
+    new_state, planned = plan_transition(previous, fact, contract, prospective=automatic)
     source_domain = "COMPANY" if is_company else "WORKSTATION"
     source = OracleActivitySource(
         factory_code=fact.factory, badge=fact.badge, source_type=fact.source_type,
@@ -106,9 +107,17 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
         domain=source_domain, mapping_revision=mapping_revision,
         sequence=(db.scalar(select(OracleActivitySource.sequence).where(OracleActivitySource.factory_code == fact.factory, OracleActivitySource.badge == fact.badge, OracleActivitySource.domain == source_domain).order_by(OracleActivitySource.sequence.desc()).limit(1)) or 0) + 1,
         planning_status="PLANNED" if planned else "NOOP",
+        block_reason=("No matching Oracle opening boundary or repeated IN" if automatic and not planned else None),
     )
     db.add(source)
     db.flush()
+    # Production SessionLocal has autoflush=False. Allocate the pair's
+    # sequence once, so OUT and IN cannot get the same sequence number.
+    last_sequence = db.scalar(select(OracleActivityMessage.sequence).where(
+        OracleActivityMessage.factory_code == fact.factory,
+        OracleActivityMessage.badge == fact.badge,
+        OracleActivityMessage.domain == source_domain,
+    ).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0
     for offset, item in enumerate(planned):
         payload = item.payload()
         frozen = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -116,7 +125,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
             source_id=source.id, ordinal=item.ordinal, request_number=item.request_number,
             physical_event_id=physical_event_id, physical_perimeter_event_id=physical_perimeter_event_id,
             domain=item.domain,
-            sequence=(db.scalar(select(OracleActivityMessage.sequence).where(OracleActivityMessage.factory_code == fact.factory, OracleActivityMessage.badge == fact.badge, OracleActivityMessage.domain == item.domain).order_by(OracleActivityMessage.sequence.desc()).limit(1)) or 0) + 1, factory_code=fact.factory, badge=fact.badge,
+            sequence=last_sequence + offset + 1, factory_code=fact.factory, badge=fact.badge,
             event_at=item.at, direction=item.direction, payload=payload,
             payload_sha256=hashlib.sha256(frozen).hexdigest(), mapping_revision=mapping_revision,
             delivery_status="PENDING", attempt_count=0,
@@ -125,6 +134,7 @@ def plan_source_fact(db: Session, fact: Fact, contract: Contract, *, mapping_rev
     stream.last_at = fact.at
     stream.next_sequence += len(planned)
     stream.next_source_sequence += 1
+    db.flush()
     return source, True
 
 
@@ -221,6 +231,147 @@ def enable_activity_transmission(db: Session, *, reviewed: bool, company_time_re
     row.perimeter_transmission_enabled = bool(company_time_reviewed and settings.oracle_activity_factory_perimeter_enabled)
 
 
+def automatic_factory(factory: str) -> bool:
+    configured = settings.oracle_activity_automatic_factory.strip()
+    return bool(configured and configured == factory)
+
+
+def automatic_terminal(factory: str, terminal: str) -> bool:
+    codes = {code.strip() for code in settings.oracle_activity_automatic_terminals.split(",") if code.strip()}
+    return automatic_factory(factory) and ("*" in codes or terminal in codes)
+
+
+def _automatic_cutover() -> datetime:
+    try:
+        value = datetime.fromisoformat(settings.oracle_activity_automatic_cutover.replace("Z", "+00:00"))
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Missing timezone")
+        return value
+    except ValueError as exc:
+        raise ContractError("Automatic Oracle scope requires one explicit timezone-aware cutover") from exc
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def automatic_control(db: Session):
+    """Initialize global configuration once, never an employee roster."""
+    cutoff = _automatic_cutover()
+    if not settings.oracle_activity_automatic_factory.strip() or not settings.oracle_activity_enabled:
+        raise ContractError("Automatic Oracle planning is disabled")
+    control = db.get(OracleActivitySettings, 1)
+    if control is None:
+        # Only the first new source initializes the global configuration.
+        _lock_stream(db, "GLOBAL", "automatic-control")
+        control = db.get(OracleActivitySettings, 1)
+        if control is None:
+            control = OracleActivitySettings(
+                id=1, enabled=True, mapping_revision="MODEL-B-AUTO-V1",
+                cutover_after=cutoff, activated_at=datetime.now(timezone.utc),
+                transmission_enabled=settings.oracle_activity_transmission_enabled,
+                workstation_transmission_enabled=settings.oracle_activity_transmission_enabled,
+                perimeter_transmission_enabled=(settings.oracle_activity_automatic_company
+                                                and settings.oracle_activity_factory_perimeter_enabled),
+            )
+            db.add(control)
+            db.flush()
+    if control.cutover_after is not None:
+        cutoff = max(cutoff, _aware(control.cutover_after))
+    return control, cutoff
+
+
+def automatic_stream(db: Session, factory: str, badge: str, at: datetime, domain: str):
+    """Create only the minimal state needed by this new source; no roster or legacy scan."""
+    if not automatic_factory(factory) or not badge:
+        raise ContractError("Missing canonical identity or automatic factory scope")
+    # Reject pre-cutover facts even before lazy initialization of global state.
+    if _aware(at) <= _automatic_cutover():
+        raise ContractError("Source before automatic Oracle cutover")
+    control, cutoff = automatic_control(db)
+    if not control.enabled or not control.mapping_revision:
+        raise ContractError("Global Oracle activity configuration is disabled or incomplete")
+    if _aware(at) <= cutoff:
+        raise ContractError("Source before global Oracle cutover")
+    _lock_stream(db, factory, badge)
+    stream = db.scalar(select(OracleActivityState).where(
+        OracleActivityState.factory_code == factory,
+        OracleActivityState.badge == badge,
+    ).with_for_update())
+    if stream is None:
+        stream = OracleActivityState(factory_code=factory, badge=badge,
+            state_json=_state_json(State(factory, badge)), cutover_after=cutoff,
+            active_contract="DERIVED", workstation_active=False, company_active=False,
+            next_sequence=1, next_source_sequence=1)
+        db.add(stream)
+        db.flush()
+    elif stream.active_contract != "DERIVED":
+        if db.scalar(select(OracleActivityMessage.id).where(
+            OracleActivityMessage.factory_code == factory, OracleActivityMessage.badge == badge
+        ).limit(1)) is not None:
+            raise ContractError("Existing derived delivery state cannot be reset")
+        stream.active_contract = "DERIVED"
+    if _aware(at) <= _aware(stream.cutover_after):
+        raise ContractError("Source before existing stream cutover")
+    # Old manually initialized presence is not an Oracle IN. Only reset an
+    # unused domain; never reset an existing source, payload or delivery attempt.
+    prior = db.scalar(select(OracleActivitySource.id).where(
+        OracleActivitySource.factory_code == factory, OracleActivitySource.badge == badge,
+        OracleActivitySource.domain == domain,
+    ).limit(1))
+    prior_message = db.scalar(select(OracleActivityMessage.id).where(
+        OracleActivityMessage.factory_code == factory, OracleActivityMessage.badge == badge,
+        OracleActivityMessage.domain == domain,
+    ).limit(1))
+    if prior is None and prior_message is None:
+        value = _state_json(_state(stream.state_json)) if stream.state_json else _state_json(State(factory, badge))
+        if domain == "COMPANY":
+            value.update(inside_company=False, company_last_at=None)
+            stream.company_blocked_reason = None
+        else:
+            value.update(inside_cell=False, activity=None, last_at=None)
+            stream.workstation_blocked_reason = None
+        stream.state_json = value
+    if domain == "COMPANY":
+        stream.company_active = True
+    else:
+        stream.workstation_active = True
+    db.flush()
+    return stream, control, cutoff
+
+
+def _record_automatic_perimeter_error(db: Session, event, reason: str) -> None:
+    db.add(OracleActivityAudit(action="AUTOMATIC_SOURCE_SKIPPED",
+        actor="system:factory-perimeter", at=event.effective_event_datetime or event.event_datetime,
+        detail={"factory_code": event.factory_code, "badge": event.person_id,
+                "domain": "COMPANY", "perimeter_event_id": event.id, "reason": reason}))
+
+
+def plan_automatic_perimeter_fact(db: Session, event) -> None:
+    from app.models.oracle_catalogue import OraclePayrollTimeType
+    from app.services.oracle_activity_planner import Boundary
+    # Only real SECURITY_DB transactions; projections and synthetic events
+    # must never become Oracle attendance.
+    if event.source_system != "SQLSERVER_SECURITY_DB" or not event.source_transaction_id or not event.person_id:
+        return
+    at = event.effective_event_datetime or event.event_datetime
+    try:
+        payroll = db.get(OraclePayrollTimeType, "Company Time ES")
+        if not payroll or not payroll.active:
+            raise ContractError("Company Time ES is not active in the Oracle catalogue")
+        stream, control, cutoff = automatic_stream(db, event.factory_code, event.person_id, at, "COMPANY")
+        if event.direction == "EXIT" and _state(stream.state_json).activity is not None:
+            _record_automatic_perimeter_error(db, event, "Factory OUT leaves workstation activity unchanged")
+        boundary = Boundary.COMPANY_IN if event.direction == "ENTER" else Boundary.COMPANY_OUT
+        plan_source_fact(db, Fact(str(event.id), event.factory_code, event.person_id, at,
+            boundary, source_type=event.source_system), Contract("Company Time ES"),
+            mapping_revision=control.mapping_revision, source_payload={"physical_perimeter_event_id": event.id,
+                "source_system": event.source_system, "direction": event.direction, "event_at": at.isoformat()},
+            cutover_after=cutoff, physical_perimeter_event_id=event.id, automatic=True)
+    except ContractError as exc:
+        _record_automatic_perimeter_error(db, event, str(exc))
+
+
 def plan_perimeter_fact(db: Session, perimeter_event) -> None:
     """Freeze an eligible SECURITY_DB/local perimeter fact without affecting cell state.
 
@@ -228,6 +379,10 @@ def plan_perimeter_fact(db: Session, perimeter_event) -> None:
     physical movement local-only.  A contradictory company boundary blocks
     only that employee stream for an operator-led reconciliation.
     """
+    if automatic_factory(perimeter_event.factory_code):
+        if settings.oracle_activity_automatic_company:
+            plan_automatic_perimeter_fact(db, perimeter_event)
+        return
     badge = perimeter_event.person_id
     if not badge:
         return
@@ -436,11 +591,12 @@ def worker_activity_cycle(client: OracleClient, session_factory) -> bool:
     return True
 
 
-def activity_monitoring_for_physical_event(db: Session, event_id: str) -> list[dict]:
+def activity_monitoring_for_physical_event(db: Session, event_id: str, *, perimeter: bool = False) -> list[dict]:
     """Return derived requests linked to a physical punch, oldest first."""
     from app.models.oracle_activity import OracleActivityAttempt
+    column = OracleActivityMessage.physical_perimeter_event_id if perimeter else OracleActivityMessage.physical_event_id
     rows = db.execute(select(OracleActivityMessage).where(
-        OracleActivityMessage.physical_event_id == event_id,
+        column == event_id,
     ).order_by(OracleActivityMessage.sequence, OracleActivityMessage.ordinal)).scalars().all()
     return [{
         "id": row.id, "request_number": row.request_number, "sequence": row.sequence,

@@ -142,6 +142,38 @@ def test_postgresql_activity_ledger_and_concurrent_duplicate_source_lock(monkeyp
             ))
             assert attempt is not None and attempt.result == "UNKNOWN" and attempt.ambiguous
         assert claim_next_activity_message(lambda: Session(engine)) is None
+
+        # New canonical employee has no eligibility or state. Concurrent
+        # first facts must create exactly one stream and one immutable request.
+        from app.services.oracle_activity_outbox import automatic_stream
+        monkeypatch.setattr(settings, "oracle_activity_automatic_factory", "F2")
+        monkeypatch.setattr(settings, "oracle_activity_automatic_cutover", at.isoformat())
+        barrier = Barrier(8)
+        def new_worker(_):
+            with Session(engine, autoflush=False) as db:
+                barrier.wait()
+                fact_at = at + timedelta(minutes=3)
+                stream, control, cutoff = automatic_stream(db, "F2", "NEW", fact_at, "WORKSTATION")
+                plan_source_fact(db, Fact("same-auto", "F2", "NEW", fact_at, Boundary.CELL_IN, activity),
+                    contract, mapping_revision=control.mapping_revision, source_payload={},
+                    cutover_after=cutoff, automatic=True)
+                db.commit()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(new_worker, range(8)))
+        with Session(engine, autoflush=False) as db:
+            fact_at = at + timedelta(minutes=4)
+            stream, control, cutoff = automatic_stream(db, "F2", "NEW", fact_at, "WORKSTATION")
+            plan_source_fact(db, Fact("break-auto", "F2", "NEW", fact_at, Boundary.CELL_TRANSITION,
+                Activity("Break ES", "439", "4391", "54T")), contract,
+                mapping_revision=control.mapping_revision, source_payload={}, cutover_after=cutoff,
+                automatic=True)
+            db.commit()
+            rows = db.scalars(select(OracleActivityMessage).where(
+                OracleActivityMessage.factory_code == "F2").order_by(OracleActivityMessage.sequence)).all()
+            assert [row.sequence for row in rows] == [1, 2, 3]
+            assert [row.direction for row in rows] == ["IN", "OUT", "IN"]
+            assert db.scalar(select(OracleActivityEligibility.id).where(
+                OracleActivityEligibility.factory_code == "F2")) is None
     finally:
         engine.dispose()
         with admin.begin() as conn:

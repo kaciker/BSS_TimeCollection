@@ -130,7 +130,8 @@ def _request_number(fact: Fact, ordinal: int) -> str:
     return "BSS-ACT-" + sha256(key.encode("utf-8")).hexdigest()
 
 
-def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State, tuple[PlannedEvent, ...]]:
+def plan_transition(state: State, fact: Fact, contract: Contract, *,
+                    prospective: bool = False) -> tuple[State, tuple[PlannedEvent, ...]]:
     """Return the next state and ordered, immutable requests; never send them.
 
     The caller must atomically persist the source-fact ledger, updated state,
@@ -181,9 +182,12 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
 
     if fact.boundary == Boundary.COMPANY_IN:
         if company:
-            raise ContractError("Company IN without preceding company OUT")
-        emit("IN", domain="COMPANY")
-        company = True
+            if not prospective:
+                raise ContractError("Company IN without preceding company OUT")
+            # A repeated genuine IN is not another Oracle opening.
+        else:
+            emit("IN", domain="COMPANY")
+            company = True
     elif fact.boundary == Boundary.CELL_IN:
         if cell or fact.next_activity is None:
             raise ContractError("Unexpected cell IN or missing activity mapping")
@@ -192,18 +196,25 @@ def plan_transition(state: State, fact: Fact, contract: Contract) -> tuple[State
         emit("IN", activity)
         cell = True
     elif fact.boundary in (Boundary.CELL_OUT, Boundary.CELL_TRANSITION):
-        if not cell or activity is None:
+        if not prospective and (not cell or activity is None):
             raise ContractError("Cell OUT without open cell activity")
+        # At a prospective cutover an OUT may have no corresponding IN in
+        # Oracle. Never manufacture it. A transition is nevertheless a real
+        # opening of the selected new activity at this physical punch.
         close_activity()
         activity = fact.next_activity
         if activity is not None:
             emit("IN", activity)
-        cell = fact.boundary == Boundary.CELL_TRANSITION and activity is not None
+        # Locally TRANSITION is an EXIT; a subsequent START_WORK closes the
+        # reason activity and reopens workshop. Keep legacy fixtures intact.
+        cell = not prospective and fact.boundary == Boundary.CELL_TRANSITION and activity is not None
     elif fact.boundary == Boundary.COMPANY_OUT:
         if not company:
-            raise ContractError("Company OUT without preceding company IN")
-        emit("OUT", domain="COMPANY")
-        company = False
+            if not prospective:
+                raise ContractError("Company OUT without preceding company IN")
+        else:
+            emit("OUT", domain="COMPANY")
+            company = False
     else:
         raise ContractError("Unsupported source boundary")
 
