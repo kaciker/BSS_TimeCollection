@@ -70,7 +70,8 @@ def movement(db, terminal, minute, direction, badge="NEW-500"):
     event = FactoryPerimeterEvent(id=f"gate-{badge}-{minute}", factory_code="ARGANDA",
         terminal_id=terminal.id, reporter_id="reader-" + badge, person_id=badge,
         direction=direction, event_datetime=at, effective_event_datetime=at,
-        source_system="SQLSERVER_SECURITY_DB", source_transaction_id=f"tx-{badge}-{minute}")
+        source_system="SQLSERVER_SECURITY_DB", source_transaction_id=f"tx-{badge}-{minute}",
+        correlation_id=f"corr-{badge}-{minute}")
     db.add(event)
     db.flush()
     plan_perimeter_fact(db, event)
