@@ -1,7 +1,8 @@
 """Factory presence and cascade regression tests."""
+import pytest
 from sqlalchemy import select
 from app.models.perimeter import FactoryPerimeterEvent
-from app.models.oracle_activity import OracleActivityState
+from app.models.oracle_activity import OracleActivityAdminConfig, OracleActivitySettings
 from app.models.time_event import TimeEvent
 from test_configuration import configured_terminal, activate_created_terminal
 from test_monitoring import monitor
@@ -48,35 +49,19 @@ def test_perimeter_can_remain_enabled_without_automatic_cell_closure(monitor):
     assert movement.auto_cell_exit_event_id is None
 
 
-def test_model_b_factory_exit_keeps_auto_close_as_reconciliation_exception(monitor):
-    client, db = monitor
-    cell, gate = setup_factory(client)
-    activate_created_terminal(client, gate)
-    assert scan(client).json()["flow"] == "FACTORY_ENTRY_RECORDED"
-    activate_created_terminal(client, cell)
-    assert scan(client).json()["flow"] == "ENTRY_RECORDED"
-    event = db.scalars(select(TimeEvent)).one()
-    badge = event.person_id or event.reporter_id
-    db.add(OracleActivityState(
-        factory_code="ARGANDA", badge=badge, state_json={
-            "factory": "ARGANDA", "badge": badge, "inside_company": False,
-            "inside_cell": True,
-            "activity": {"payroll_type": "Workshop Entry ES", "work_area": "439", "machine": "4391", "cell": "54T"},
-            "last_at": event.event_datetime.isoformat(), "company_last_at": None,
-        }, cutover_after=event.event_datetime, next_sequence=1, next_source_sequence=1,
-        active_contract="DERIVED", workstation_active=True, company_active=False,
-    ))
-    db.commit()
-    assert client.put("/api/v1/admin/perimeter/terminals/GATE/role", json={"factory_code": "ARGANDA", "role": "PERIMETER_EXIT"}).status_code == 200
-    gate_exit = client.post("/api/v1/admin/terminals/GATE/provision").json()
-    activate_created_terminal(client, gate_exit)
-    assert scan(client).json()["flow"] == "FACTORY_EXIT_RECORDED"
-    assert [row.state_effect for row in db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()] == ["ENTER"]
-    movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
-    assert movement.auto_cell_exit_event_id is None
-
-
-def test_perimeter_required_and_cascade_queues_only_cell_exit(monitor):
+@pytest.mark.parametrize(("gate_kind", "gate_name"), [
+    ("mapping", "admin_mapping"),
+    ("process", "oracle_activity_enabled"),
+    ("process", "oracle_activity_transmission_enabled"),
+    ("process", "oracle_activity_factory_perimeter_enabled"),
+    ("database", "enabled"),
+    ("database", "transmission_enabled"),
+    ("database", "workstation_transmission_enabled"),
+    ("database", "perimeter_transmission_enabled"),
+])
+def test_arganda_factory_out_keeps_workstation_exception_for_reconciliation(
+    monitor, monkeypatch, gate_kind, gate_name,
+):
     client, db = monitor
     cell, gate = setup_factory(client)
     token = client.post('/api/v1/admin/terminals/CLOCK-A/provision').json()['activation_token']
@@ -88,6 +73,22 @@ def test_perimeter_required_and_cascade_queues_only_cell_exit(monitor):
     token = client.post('/api/v1/admin/terminals/CLOCK-A/provision').json()['activation_token']
     assert client.post('/api/v1/terminal/activate', json={'token': token}).status_code == 200
     assert scan(client).json()["flow"] == "ENTRY_RECORDED"
+    if gate_kind == "mapping":
+        from datetime import datetime, timezone
+        db.add(OracleActivityAdminConfig(
+            id=1, mapping_revision="ARGANDA-TEST", mapping_json={},
+            company_time_reviewed=False, review_reference="test",
+            updated_at=datetime.now(timezone.utc), updated_by="test",
+        ))
+        db.commit()
+    elif gate_kind == "process":
+        from app.core.config import settings
+        monkeypatch.setattr(settings, gate_name, True)
+    else:
+        control = db.get(OracleActivitySettings, 1) or OracleActivitySettings(id=1)
+        setattr(control, gate_name, True)
+        db.add(control)
+        db.commit()
     token = client.post('/api/v1/admin/terminals/GATE/provision').json()['activation_token']
     assert client.post('/api/v1/terminal/activate', json={'token': token}).status_code == 200
     assert client.put("/api/v1/admin/perimeter/terminals/GATE/role", json={"factory_code": "ARGANDA", "role": "PERIMETER_EXIT"}).status_code == 200
@@ -95,8 +96,10 @@ def test_perimeter_required_and_cascade_queues_only_cell_exit(monitor):
     assert result.status_code == 200, result.text
     assert result.json()["flow"] == "FACTORY_EXIT_RECORDED"
     events = db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()
-    assert len(events) == 2
-    assert [e.state_effect for e in events] == ["ENTER", "EXIT"]
+    assert len(events) == 1
+    assert [e.state_effect for e in events] == ["ENTER"]
+    movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
+    assert movement.auto_cell_exit_event_id is None
 
 
 def test_duplicate_and_open_uid(monitor):
@@ -131,7 +134,8 @@ def test_bidirectional_repeated_reads_do_not_toggle_presence(monitor):
     assert len(db.scalars(select(FactoryPerimeterEvent)).all()) == 1
 
 
-def test_cascade_preserves_entry_snapshots_after_cell_configuration_change(monitor):
+def test_arganda_model_b_factory_exit_does_not_close_cell_after_configuration_change(monitor, monkeypatch):
+    from app.core.config import settings
     from app.models.terminal import Terminal
     client, db = monitor
     _, gate = setup_factory(client)
@@ -140,6 +144,7 @@ def test_cascade_preserves_entry_snapshots_after_cell_configuration_change(monit
     token = client.post('/api/v1/admin/terminals/CLOCK-A/provision').json()['activation_token']
     client.post('/api/v1/terminal/activate', json={'token': token})
     assert scan(client).json()["flow"] == "ENTRY_RECORDED"
+    monkeypatch.setattr(settings, "oracle_activity_enabled", True)
     entry = db.scalar(select(TimeEvent))
     cell = db.scalar(select(Terminal).where(Terminal.code == "CLOCK-A"))
     cell.external_device_id = "CHANGED"
@@ -150,10 +155,12 @@ def test_cascade_preserves_entry_snapshots_after_cell_configuration_change(monit
     token = client.post('/api/v1/admin/terminals/GATE/provision').json()['activation_token']
     client.post('/api/v1/terminal/activate', json={'token': token})
     assert scan(client).json()["flow"] == "FACTORY_EXIT_RECORDED"
-    leave = db.scalar(select(TimeEvent).where(TimeEvent.state_effect == "EXIT"))
-    assert leave.device_id == entry.device_id
-    assert leave.oracle_attributes == entry.oracle_attributes
-    assert leave.project_line_code == entry.project_line_code
+    events = db.scalars(select(TimeEvent).order_by(TimeEvent.created_at)).all()
+    assert len(events) == 1
+    assert events[0].id == entry.id
+    assert events[0].state_effect == "ENTER"
+    movement = db.scalars(select(FactoryPerimeterEvent).order_by(FactoryPerimeterEvent.event_datetime.desc())).first()
+    assert movement.auto_cell_exit_event_id is None
 
 
 def test_cascade_commit_failure_rolls_back_both_movements(monitor, monkeypatch):

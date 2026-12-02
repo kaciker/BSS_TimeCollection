@@ -139,11 +139,33 @@ def create_auto_cell_exit_for_factory_exit(
     *,
     strict: bool = True,
 ) -> TimeEvent | None:
-    """Close the active cell using stable person identity when it is resolvable."""
+    """Apply legacy factory-exit cell closure outside Model B's ARGANDA scope."""
     if not config.auto_cell_exit_enabled:
         # The physical perimeter movement is still recorded by the caller.
         # Do not manufacture a cell event or an Oracle workstation boundary.
         return None
+    # Model B keeps ARGANDA factory and workstation boundaries independent.
+    # Detect it through the reviewed mapping/runtime config and every process
+    # or database gate, not through an activated per-employee stream. Thus a
+    # factory OUT never manufactures a workstation OUT under Model B.
+    if factory_code == "ARGANDA":
+        from app.models.oracle_activity import OracleActivityAdminConfig, OracleActivitySettings
+        mapping = db.get(OracleActivityAdminConfig, 1)
+        activity_settings = db.get(OracleActivitySettings, 1)
+        model_b_selected = (
+            mapping is not None
+            or bool(activity_settings and (
+                activity_settings.enabled or activity_settings.mapping_revision
+                or activity_settings.transmission_enabled
+                or activity_settings.workstation_transmission_enabled
+                or activity_settings.perimeter_transmission_enabled
+            ))
+            or settings.oracle_activity_enabled
+            or settings.oracle_activity_transmission_enabled
+            or settings.oracle_activity_factory_perimeter_enabled
+        )
+        if model_b_selected:
+            return None
     from app.services.event_service import _create_event
     from app.services.person_identity import (
         PersonIdentityError,
@@ -186,23 +208,6 @@ def create_auto_cell_exit_for_factory_exit(
         .limit(1)
     )
     if last_cell is None or last_cell.state_effect != "ENTER":
-        return None
-
-    # Model B treats the physical factory boundary and Workstation activity
-    # as independent domains. Resolve through the linked last cell event too,
-    # since a reader badge need not equal the canonical Model B badge.
-    from app.models.oracle_activity import OracleActivityState
-    stream_badges = {badge}
-    if identity is not None:
-        stream_badges.add(identity.person_id)
-    if last_cell.person_id:
-        stream_badges.add(last_cell.person_id)
-    derived_stream = db.scalar(select(OracleActivityState.id).where(
-        OracleActivityState.factory_code == factory_code,
-        OracleActivityState.badge.in_(stream_badges),
-        OracleActivityState.active_contract == "DERIVED",
-    ).limit(1))
-    if derived_stream:
         return None
 
     cell_time = last_cell.event_datetime

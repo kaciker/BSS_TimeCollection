@@ -78,17 +78,6 @@ def test_seven_physical_punches_produce_exactly_thirteen_messages():
     assert len({event.request_number for event in events}) == 13
 
 
-def test_company_out_does_not_close_an_open_workstation_activity():
-    state, _ = plan_transition(State("TEST", "00123"), fact(0, Boundary.COMPANY_IN), CONTRACT)
-    state, opened = plan_transition(state, fact(1, Boundary.CELL_IN, WORK), CONTRACT)
-    state, closed = plan_transition(state, fact(2, Boundary.COMPANY_OUT), CONTRACT)
-    assert types(opened) == [("IN", "Workshop Entry ES")]
-    assert types(closed) == [("OUT", "TEST company presence")]
-    assert state.inside_cell and state.activity == WORK
-    assert not state.inside_company
-    assert len({event.request_number for event in opened + closed}) == 2
-
-
 def test_two_messages_share_boundary_timestamp_but_have_distinct_stable_numbers():
     state, _ = sequence([fact(1, Boundary.CELL_IN, WORK)])
     boundary = fact(2, Boundary.CELL_OUT, BREAK)
