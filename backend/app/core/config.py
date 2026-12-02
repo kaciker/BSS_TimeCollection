@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     oracle_activity_transmission_enabled: bool = False
     oracle_activity_batch_size: int = 20
     oracle_activity_factory_perimeter_enabled: bool = False
+    # Explicit installation scope, never an employee roster. Empty is the
+    # existing manual/legacy mode. Company scope is separately factory-wide.
+    oracle_activity_automatic_factory: str = ""
+    oracle_activity_automatic_terminals: str = ""
+    oracle_activity_automatic_company: bool = False
+    oracle_activity_automatic_cutover: str = ""
     oracle_base_url: str = "https://fa-eocc-dev2-saasfaprod1.fa.ocs.oraclecloud.com"
     oracle_api_path: str = "/hcmRestApi/resources/11.13.18.05/timeEventRequests"
     oracle_source_id: str = "HUT_TCD_SUPP1"

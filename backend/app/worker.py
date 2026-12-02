@@ -112,6 +112,11 @@ def claim_next_event() -> str | None:
             .order_by(TimeEvent.created_at)
             .with_only_columns(TimeEvent.id)
         )
+        # No legacy replay or fallback inside a selected automatic factory.
+        if settings.oracle_activity_automatic_factory.strip():
+            from app.models.terminal import Terminal
+            statement = statement.where(~TimeEvent.terminal_id.in_(
+                select(Terminal.id).where(Terminal.factory_code == settings.oracle_activity_automatic_factory.strip())))
         if allowlist_configured:
             statement = statement.where(TimeEvent.id.in_(allowed_event_ids))
         elif settings.oracle_delivery_created_after.strip():
