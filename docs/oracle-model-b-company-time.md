@@ -24,8 +24,10 @@ is per factory, badge, and domain.
 
 For ARGANDA under Model B, a factory EXIT never creates a cell TimeEvent or an
 artificial workstation Oracle OUT, regardless of the auto-close setting or
-which Oracle process/transmission domain is enabled. The physical factory exit
-is retained and any open workstation activity remains an explicit
+which Oracle process/transmission domain is enabled. This applies when Model B
+is selected by its reviewed mapping/runtime configuration or any activity or
+transmission gate, before or after an employee stream is activated. The physical
+factory exit is retained and any open workstation activity remains an explicit
 monitoring/reconciliation exception. Other factory behavior continues to use
 `factory_perimeter_settings.auto_cell_exit_enabled`.
 
